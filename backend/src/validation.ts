@@ -1,0 +1,3 @@
+import { z } from 'zod';
+export const taskSchema = z.object({ project_id: z.coerce.number().int().positive().nullable().optional(), title: z.string().trim().min(1).max(180), description: z.string().max(3000).optional().default(''), status: z.enum(['pending','in_progress','completed']).default('pending'), priority: z.enum(['low','medium','high','urgent']).default('medium'), due_date: z.string().datetime().nullable().optional() });
+export const projectSchema = z.object({ name: z.string().trim().min(1).max(120), description: z.string().max(3000).optional().default(''), status: z.enum(['active','on_hold','completed']).default('active') });

@@ -1,0 +1,10 @@
+import { Router } from 'express';
+import { query } from '../db/pool.js';
+import { taskSchema } from '../validation.js';
+export const tasksRouter = Router();
+const select=`SELECT t.*, p.name project_name FROM tasks t LEFT JOIN projects p ON p.id=t.project_id`;
+tasksRouter.get('/', async (req,res) => { const search=String(req.query.search||''); const status=String(req.query.status||''); const priority=String(req.query.priority||''); const {rows}=await query(`${select} WHERE ($1='' OR t.title ILIKE '%' || $1 || '%') AND ($2='' OR t.status=$2) AND ($3='' OR t.priority=$3) ORDER BY t.due_date NULLS LAST, t.created_at DESC`,[search,status,priority]); res.json(rows); });
+tasksRouter.get('/:id', async (req,res) => { const {rows}=await query(`${select} WHERE t.id=$1`,[req.params.id]); if(!rows[0]) return res.status(404).json({error:'Task not found'}); res.json(rows[0]); });
+tasksRouter.post('/', async (req,res) => { const d=taskSchema.parse(req.body); const {rows}=await query('INSERT INTO tasks (project_id,title,description,status,priority,due_date) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',[d.project_id??null,d.title,d.description,d.status,d.priority,d.due_date??null]); await query('INSERT INTO activity_logs (action,entity_type,entity_id,detail) VALUES ($1,$2,$3,$4)',['created','task',rows[0].id,rows[0].title]); res.status(201).json(rows[0]); });
+tasksRouter.put('/:id', async (req,res) => { const d=taskSchema.parse(req.body); const {rows}=await query('UPDATE tasks SET project_id=$1,title=$2,description=$3,status=$4,priority=$5,due_date=$6,updated_at=NOW() WHERE id=$7 RETURNING *',[d.project_id??null,d.title,d.description,d.status,d.priority,d.due_date??null,req.params.id]); if(!rows[0]) return res.status(404).json({error:'Task not found'}); res.json(rows[0]); });
+tasksRouter.delete('/:id', async (req,res) => { const r=await query('DELETE FROM tasks WHERE id=$1',[req.params.id]); if(!r.rowCount) return res.status(404).json({error:'Task not found'}); res.status(204).end(); });

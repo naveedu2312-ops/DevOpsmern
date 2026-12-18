@@ -1,0 +1,37 @@
+{
+  "title": "Nexus TaskFlow Overview",
+  "uid": "nexus-taskflow-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Application Availability (up)",
+      "type": "stat",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "up{job=\"nexus-taskflow-backend\"}", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "title": "Total HTTP Requests",
+      "type": "timeseries",
+      "gridPos": { "h": 6, "w": 9, "x": 6, "y": 0 },
+      "targets": [{ "expr": "sum(rate(http_requests_total[1m])) by (route)", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "title": "HTTP 5xx Error Rate",
+      "type": "timeseries",
+      "gridPos": { "h": 6, "w": 9, "x": 15, "y": 0 },
+      "targets": [{ "expr": "sum(rate(http_requests_total{status=~\"5..\"}[1m]))", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "title": "Node.js Process Memory (RSS)",
+      "type": "timeseries",
+      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 6 },
+      "targets": [{ "expr": "process_resident_memory_bytes{job=\"nexus-taskflow-backend\"}", "refId": "A" }]
+    }
+  ]
+}
