@@ -294,6 +294,15 @@
             - { ns: monitoring, name: grafana }
           changed_when: false
 
+        - name: Wait until the NEW revision is fully rolled out (not just old pods available)
+          ansible.builtin.command: "{{ kubectl }} -n {{ item.ns }} rollout status deployment/{{ item.name }} --timeout=300s"
+          loop:
+            - { ns: nexus-taskflow, name: backend }
+            - { ns: nexus-taskflow, name: frontend }
+            - { ns: monitoring, name: prometheus }
+            - { ns: monitoring, name: grafana }
+          changed_when: false
+
         - name: Wait for node-exporter DaemonSet
           ansible.builtin.command: "{{ kubectl }} -n monitoring rollout status daemonset/node-exporter --timeout=180s"
           changed_when: false
