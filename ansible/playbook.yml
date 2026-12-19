@@ -31,16 +31,35 @@
         path: /usr/local/bin/k3s
       register: k3s_bin
 
-    - name: Install K3s server (only when absent - existing installs are preserved)
+    - name: Read current K3s service definition
+      ansible.builtin.slurp:
+        src: /etc/systemd/system/k3s.service
+      register: k3s_unit
+      when: k3s_bin.stat.exists
+      failed_when: false
+
+    - name: Decide whether K3s needs (re)configuration
+      ansible.builtin.set_fact:
+        k3s_private_ip: "{{ ansible_facts['default_ipv4']['address'] }}"
+        k3s_needs_install: >-
+          {{ (not k3s_bin.stat.exists)
+             or ('node-external-ip' in (k3s_unit.content | default('') | b64decode))
+             or ('--advertise-address' not in (k3s_unit.content | default('') | b64decode)) }}
+
+    # The API server must advertise the PRIVATE IP: an EC2 instance cannot reach
+    # its own public IP on 6443, which breaks every pod that talks to the API.
+    # Re-running the installer only rewrites the service; cluster data is kept.
+    - name: Install / reconfigure K3s server
       ansible.builtin.shell: |
         set -o pipefail
         curl -sfL https://get.k3s.io | \
           INSTALL_K3S_CHANNEL=stable \
-          INSTALL_K3S_EXEC="server --write-kubeconfig-mode 644 --disable traefik --node-external-ip {{ ansible_host }}" \
+          INSTALL_K3S_EXEC="server --write-kubeconfig-mode 644 --disable traefik --advertise-address {{ k3s_private_ip }} --node-ip {{ k3s_private_ip }} --tls-san {{ ansible_host }}" \
           sh -
       args:
         executable: /bin/bash
-      when: not k3s_bin.stat.exists
+      when: k3s_needs_install | bool
+      register: k3s_install
 
     - name: Host network diagnostics (firewall state before K3s networking checks)
       ansible.builtin.shell: |
@@ -100,9 +119,17 @@
     - name: Restart stuck system pods after network fixes
       ansible.builtin.command: k3s kubectl -n kube-system delete pod -l '{{ item }}' --wait=false
       loop: ["k8s-app=kube-dns", "app=local-path-provisioner", "k8s-app=metrics-server"]
-      when: (ufw_fix is changed) or (fwd_fix is changed)
+      when: (ufw_fix is changed) or (fwd_fix is changed) or (k3s_install is changed)
       changed_when: true
       failed_when: false
+
+    - name: Verify the API service points at the private IP
+      ansible.builtin.command: k3s kubectl get endpointslice kubernetes -n default -o jsonpath='{.endpoints[*].addresses[*]}'
+      register: api_ep
+      retries: 12
+      delay: 5
+      until: k3s_private_ip in api_ep.stdout
+      changed_when: false
 
     - name: Wait for CoreDNS and the storage provisioner (pods must reach the API)
       ansible.builtin.shell: |
