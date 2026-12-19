@@ -285,7 +285,7 @@
     - name: Wait for workloads (collect diagnostics on failure)
       block:
         - name: Wait for rollouts to complete
-          ansible.builtin.command: "{{ kubectl }} -n {{ item.ns }} rollout status deployment/{{ item.name }} --timeout=240s"
+          ansible.builtin.command: "{{ kubectl }} -n {{ item.ns }} wait --for=condition=Available deployment/{{ item.name }} --timeout=300s"
           loop:
             - { ns: nexus-taskflow, name: postgres }
             - { ns: nexus-taskflow, name: backend }
