@@ -195,19 +195,57 @@
       ansible.builtin.debug:
         var: apply_out.stdout_lines
 
-    - name: Wait for rollouts to complete
-      ansible.builtin.command: "{{ kubectl }} -n {{ item.ns }} rollout status deployment/{{ item.name }} --timeout=300s"
-      loop:
-        - { ns: nexus-taskflow, name: postgres }
-        - { ns: nexus-taskflow, name: backend }
-        - { ns: nexus-taskflow, name: frontend }
-        - { ns: monitoring, name: prometheus }
-        - { ns: monitoring, name: grafana }
-      changed_when: false
+    - name: Wait for workloads (collect diagnostics on failure)
+      block:
+        - name: Wait for rollouts to complete
+          ansible.builtin.command: "{{ kubectl }} -n {{ item.ns }} rollout status deployment/{{ item.name }} --timeout=240s"
+          loop:
+            - { ns: nexus-taskflow, name: postgres }
+            - { ns: nexus-taskflow, name: backend }
+            - { ns: nexus-taskflow, name: frontend }
+            - { ns: monitoring, name: prometheus }
+            - { ns: monitoring, name: grafana }
+          changed_when: false
 
-    - name: Wait for node-exporter DaemonSet
-      ansible.builtin.command: "{{ kubectl }} -n monitoring rollout status daemonset/node-exporter --timeout=180s"
-      changed_when: false
+        - name: Wait for node-exporter DaemonSet
+          ansible.builtin.command: "{{ kubectl }} -n monitoring rollout status daemonset/node-exporter --timeout=180s"
+          changed_when: false
+      rescue:
+        - name: Diagnostics - pods, PVCs and recent events
+          ansible.builtin.shell: |
+            {{ kubectl }} get pods,pvc -A -o wide
+            echo "----- EVENTS"
+            {{ kubectl }} get events -A --sort-by=.lastTimestamp | tail -60
+          args:
+            executable: /bin/bash
+          register: diag
+          changed_when: false
+          failed_when: false
+
+        - name: Diagnostics - describe and logs of non-ready pods
+          ansible.builtin.shell: |
+            for ns in nexus-taskflow monitoring kube-system; do
+              for p in $({{ kubectl }} -n $ns get pods --no-headers | awk '$2 !~ /^([0-9]+)\/\1$/ || $3 != "Running" {print $1}'); do
+                echo "========== $ns/$p"
+                {{ kubectl }} -n $ns describe pod $p | sed -n '/^Containers:/,$p' | grep -vE '^\s+(Mounts|/var/run/secrets)' | tail -45
+                echo "----- logs"
+                {{ kubectl }} -n $ns logs $p --all-containers --tail=40 2>&1
+                {{ kubectl }} -n $ns logs $p --all-containers --previous --tail=20 2>/dev/null
+              done
+            done
+          args:
+            executable: /bin/bash
+          register: diag2
+          changed_when: false
+          failed_when: false
+
+        - name: Show diagnostics
+          ansible.builtin.debug:
+            msg: "{{ diag.stdout_lines + diag2.stdout_lines }}"
+
+        - name: Fail deployment
+          ansible.builtin.fail:
+            msg: "Workloads did not become ready - see diagnostics above"
 
     - name: Collect cluster state
       ansible.builtin.command: "{{ kubectl }} get nodes,pods,svc,pvc -A -o wide"
