@@ -19,6 +19,8 @@ spec:
       labels:
         app: backend
     spec:
+      nodeSelector:
+        nexus/app: "true"
       imagePullSecrets:
         - name: ghcr-pull
       securityContext:

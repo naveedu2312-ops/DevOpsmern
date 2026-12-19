@@ -113,7 +113,8 @@ resource "aws_network_interface_sg_attachment" "server" {
 }
 
 # ---------------------------------------------------------------------------
-# Optional K3s worker nodes (default 0 - each one costs money).
+# K3s worker nodes - one per service role (default: app + monitoring).
+# Each instance costs money; set worker_roles = [] to run everything on the server.
 # ---------------------------------------------------------------------------
 data "aws_ami" "ubuntu" {
   most_recent = true
@@ -126,11 +127,11 @@ data "aws_ami" "ubuntu" {
 }
 
 resource "aws_instance" "worker" {
-  count = var.worker_count
+  for_each = toset(var.worker_roles)
 
   ami                         = data.aws_ami.ubuntu.id
   instance_type               = var.worker_instance_type
-  key_name                    = var.key_name
+  key_name                    = data.aws_instance.server.key_name
   subnet_id                   = data.aws_instance.server.subnet_id
   vpc_security_group_ids      = [aws_security_group.k3s.id]
   associate_public_ip_address = true
@@ -146,7 +147,7 @@ resource "aws_instance" "worker" {
   }
 
   tags = {
-    Name = "${var.project_name}-worker-${count.index + 1}"
-    Role = "k3s-agent"
+    Name = "${var.project_name}-worker-${each.key}"
+    Role = each.key
   }
 }

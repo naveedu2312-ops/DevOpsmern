@@ -61,6 +61,8 @@ spec:
       labels:
         app: prometheus
     spec:
+      nodeSelector:
+        nexus/monitoring: "true"
       serviceAccountName: prometheus
       securityContext:
         runAsNonRoot: true

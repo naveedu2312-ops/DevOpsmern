@@ -14,6 +14,11 @@
       ansible.builtin.wait_for_connection:
         timeout: 300
 
+    - name: Wait for cloud-init (fresh instances hold the apt lock while booting)
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+      failed_when: false
+
     - name: Install base packages
       ansible.builtin.apt:
         name: [curl, ca-certificates, gnupg, jq]
@@ -149,8 +154,14 @@
       register: k3s_token_raw
       no_log: true
 
+    - name: Read K3s server version (agents must match it)
+      ansible.builtin.shell: k3s --version | head -1 | awk '{print $3}'
+      register: k3s_ver
+      changed_when: false
+
     - name: Remember join token and server address for agents
       ansible.builtin.set_fact:
+        k3s_version: "{{ k3s_ver.stdout | trim }}"
         k3s_join_token: "{{ k3s_token_raw.content | b64decode | trim }}"
         k3s_server_ip: "{{ ansible_facts['default_ipv4']['address'] }}"
       no_log: true
@@ -167,17 +178,25 @@
         path: /usr/local/bin/k3s
       register: k3s_agent_bin
 
-    - name: Join node to the cluster
+    - name: Join node to the cluster (same K3s version as the server)
       ansible.builtin.shell: |
         set -o pipefail
-        curl -sfL https://get.k3s.io | INSTALL_K3S_CHANNEL=stable sh -s - agent
+        curl -sfL https://get.k3s.io | sh -
       args:
         executable: /bin/bash
       environment:
+        INSTALL_K3S_VERSION: "{{ hostvars[server_host].k3s_version }}"
+        INSTALL_K3S_EXEC: "agent --node-ip {{ node_private_ip | default(ansible_facts['default_ipv4']['address']) }}"
         K3S_URL: "https://{{ hostvars[server_host].k3s_server_ip }}:6443"
         K3S_TOKEN: "{{ hostvars[server_host].k3s_join_token }}"
       when: not k3s_agent_bin.stat.exists
       no_log: true
+
+    - name: Ensure K3s agent is running
+      ansible.builtin.systemd:
+        name: k3s-agent
+        state: started
+        enabled: true
 
 - name: Deploy Nexus TaskFlow + monitoring to K3s
   hosts: k3s_server
@@ -258,6 +277,75 @@
         GHU: "{{ ghcr_user }}"
         GHT: "{{ ghcr_token }}"
       no_log: true
+      changed_when: false
+
+    # Each service role runs on the node that carries its label. A role without a
+    # dedicated worker falls back to the server, so the stack also runs on one node.
+    - name: Label nodes by service role (app / data / monitoring)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        node_by_ip() { {{ kubectl }} get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}' | awk -v ip="$1" '$2==ip{print $1}'; }
+        for role in app data monitoring; do
+          case "$role" in
+        {% for h in groups['k3s_agents'] %}
+            {{ hostvars[h].node_role }}) ip="{{ hostvars[h].node_private_ip }}" ;;
+        {% endfor %}
+            *) ip="{{ hostvars[groups['k3s_server'][0]].k3s_private_ip }}" ;;
+          esac
+          target=$(node_by_ip "$ip")
+          [ -n "$target" ] || { echo "no node with InternalIP $ip for role $role"; exit 1; }
+          for n in $({{ kubectl }} get nodes -o name); do
+            if [ "$n" = "node/$target" ]; then
+              {{ kubectl }} label "$n" "nexus/$role=true" --overwrite >/dev/null
+            else
+              {{ kubectl }} label "$n" "nexus/$role-" >/dev/null 2>&1 || true
+            fi
+          done
+          echo "$role -> $target ($ip)"
+        done
+        {{ kubectl }} get nodes -L nexus/app,nexus/data,nexus/monitoring
+      args:
+        executable: /bin/bash
+      register: node_labels
+      changed_when: false
+
+    - name: Node role labels
+      ansible.builtin.debug:
+        var: node_labels.stdout_lines
+
+    # local-path volumes are pinned to the node that created them. Monitoring data
+    # (metrics history, Grafana state) is recreated on its new node; the database
+    # volume is never moved automatically.
+    - name: Relocate monitoring volumes to the monitoring node when needed
+      ansible.builtin.shell: |
+        set -uo pipefail
+        target=$({{ kubectl }} get nodes -l nexus/monitoring=true -o jsonpath='{.items[0].metadata.name}')
+        for pair in prometheus:prometheus-data grafana:grafana-data; do
+          deploy=${pair%%:*}; pvc=${pair##*:}
+          pv=$({{ kubectl }} -n monitoring get pvc "$pvc" -o jsonpath='{.spec.volumeName}' 2>/dev/null) || continue
+          [ -n "$pv" ] || continue
+          node=$({{ kubectl }} get pv "$pv" -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}')
+          if [ "$node" != "$target" ]; then
+            echo "moving $pvc: $node -> $target"
+            {{ kubectl }} -n monitoring delete deployment "$deploy" --ignore-not-found --wait=true
+            {{ kubectl }} -n monitoring delete pvc "$pvc" --wait=true --timeout=120s
+          fi
+        done
+      args:
+        executable: /bin/bash
+      register: relocate
+      changed_when: "'moving' in relocate.stdout"
+
+    - name: Refuse to move the database volume automatically
+      ansible.builtin.shell: |
+        set -uo pipefail
+        target=$({{ kubectl }} get nodes -l nexus/data=true -o jsonpath='{.items[0].metadata.name}')
+        pv=$({{ kubectl }} -n nexus-taskflow get pvc postgres-pvc -o jsonpath='{.spec.volumeName}' 2>/dev/null) || exit 0
+        [ -n "$pv" ] || exit 0
+        node=$({{ kubectl }} get pv "$pv" -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}')
+        [ "$node" = "$target" ] || { echo "postgres data lives on $node but the data role is $target - migrate it manually (pg_dump/restore)"; exit 1; }
+      args:
+        executable: /bin/bash
       changed_when: false
 
     - name: Ensure manifest directory exists
@@ -342,6 +430,31 @@
         - name: Fail deployment
           ansible.builtin.fail:
             msg: "Workloads did not become ready - see diagnostics above"
+
+    - name: Verify every service runs on its own role node
+      ansible.builtin.shell: |
+        set -uo pipefail
+        fail=0
+        printf '%-15s %-11s %-30s %s\n' NAMESPACE SERVICE NODE EXPECTED-ROLE
+        for spec in nexus-taskflow:frontend:app nexus-taskflow:backend:app nexus-taskflow:postgres:data monitoring:prometheus:monitoring monitoring:grafana:monitoring; do
+          IFS=: read ns app role <<< "$spec"
+          for node in $({{ kubectl }} -n "$ns" get pods -l app="$app" --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}'); do
+            if {{ kubectl }} get nodes -l "nexus/$role=true" -o name | grep -qx "node/$node"; then res=OK; else res=WRONG; fail=1; fi
+            printf '%-15s %-11s %-30s %s %s\n' "$ns" "$app" "$node" "$role" "$res"
+          done
+        done
+        exit $fail
+      args:
+        executable: /bin/bash
+      register: placement
+      retries: 9
+      delay: 10
+      until: placement.rc == 0
+      changed_when: false
+
+    - name: Service placement
+      ansible.builtin.debug:
+        var: placement.stdout_lines
 
     - name: Collect cluster state
       ansible.builtin.command: "{{ kubectl }} get nodes,pods,svc,pvc -A -o wide"

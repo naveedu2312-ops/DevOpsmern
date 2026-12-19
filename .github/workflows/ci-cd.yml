@@ -25,7 +25,7 @@ env:
   REGISTRY: ghcr.io
   AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
   EC2_PUBLIC_IP: ${{ vars.EC2_PUBLIC_IP || '98.94.87.70' }}
-  WORKER_COUNT: ${{ vars.WORKER_COUNT || '0' }}
+  WORKER_ROLES: ${{ vars.WORKER_ROLES || '["app","monitoring"]' }}
 
 jobs:
   # ---------------------------------------------------------------- 1. TEST
@@ -326,7 +326,7 @@ jobs:
       cancel-in-progress: false
     outputs:
       server_ip: ${{ steps.out.outputs.server_ip }}
-      worker_ips: ${{ steps.out.outputs.worker_ips }}
+      workers: ${{ steps.out.outputs.workers }}
     defaults:
       run:
         working-directory: terraform
@@ -334,7 +334,7 @@ jobs:
       TF_IN_AUTOMATION: 'true'
       TF_VAR_aws_region: ${{ vars.AWS_REGION || 'us-east-1' }}
       TF_VAR_server_public_ip: ${{ vars.EC2_PUBLIC_IP || '98.94.87.70' }}
-      TF_VAR_worker_count: ${{ vars.WORKER_COUNT || '0' }}
+      TF_VAR_worker_roles: ${{ vars.WORKER_ROLES || '["app","monitoring"]' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check required secrets
@@ -408,7 +408,7 @@ jobs:
         id: out
         run: |
           echo "server_ip=$(terraform output -raw server_public_ip)" >> "$GITHUB_OUTPUT"
-          echo "worker_ips=$(terraform output -json worker_public_ips | jq -c .)" >> "$GITHUB_OUTPUT"
+          echo "workers=$(terraform output -json workers | jq -c .)" >> "$GITHUB_OUTPUT"
           terraform output
       - name: Upload plan
         if: always()
@@ -432,7 +432,7 @@ jobs:
       packages: read
     env:
       SERVER_IP: ${{ needs.terraform.outputs.server_ip }}
-      WORKER_IPS: ${{ needs.terraform.outputs.worker_ips }}
+      WORKERS: ${{ needs.terraform.outputs.workers }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check required secrets
@@ -464,7 +464,8 @@ jobs:
             echo "[k3s_server]"
             echo "${SERVER_IP} ansible_user=ubuntu"
             echo "[k3s_agents]"
-            echo "${WORKER_IPS:-[]}" | jq -r '.[]' | sed 's/$/ ansible_user=ubuntu/'
+            W="$WORKERS"; [ -n "$W" ] || W='{}'
+            echo "$W" | jq -r 'to_entries[] | "\(.value.public_ip) ansible_user=ubuntu node_role=\(.key) node_private_ip=\(.value.private_ip)"'
             echo "[all:vars]"
             echo "ansible_ssh_private_key_file=~/.ssh/ec2.pem"
           } > inventory.ini

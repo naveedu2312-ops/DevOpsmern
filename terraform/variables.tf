@@ -16,27 +16,21 @@ variable "server_public_ip" {
   default     = "98.94.87.70"
 }
 
-variable "key_name" {
-  description = "Existing EC2 key pair name (used for worker nodes)"
-  type        = string
-  default     = "Devopsfinal"
-}
-
-variable "worker_count" {
-  description = "Number of extra K3s worker instances to create. Each m7i-flex.large is roughly 70 USD/month of credits."
-  type        = number
-  default     = 0
+variable "worker_roles" {
+  description = "One K3s worker instance is created per role. Allowed roles: app, monitoring, data."
+  type        = list(string)
+  default     = ["app", "monitoring"]
 
   validation {
-    condition     = var.worker_count >= 0 && var.worker_count <= 2
-    error_message = "worker_count must be between 0 and 2."
+    condition     = length(var.worker_roles) <= 3 && alltrue([for r in var.worker_roles : contains(["app", "monitoring", "data"], r)])
+    error_message = "worker_roles may contain at most app, monitoring and data."
   }
 }
 
 variable "worker_instance_type" {
-  description = "Instance type for worker nodes"
+  description = "Instance type for worker nodes (t3.small is about 20 USD/month each incl. disk and public IP)"
   type        = string
-  default     = "m7i-flex.large"
+  default     = "t3.small"
 }
 
 variable "worker_volume_size" {

@@ -19,6 +19,8 @@ spec:
       labels:
         app: frontend
     spec:
+      nodeSelector:
+        nexus/app: "true"
       imagePullSecrets:
         - name: ghcr-pull
       containers:

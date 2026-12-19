@@ -1,5 +1,4 @@
 aws_region       = "us-east-1"
 project_name     = "nexus-taskflow"
 server_public_ip = "98.94.87.70"
-key_name         = "Devopsfinal"
-worker_count     = 0
+worker_roles     = ["app", "monitoring"]

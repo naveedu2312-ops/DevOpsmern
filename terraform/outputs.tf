@@ -13,9 +13,15 @@ output "server_private_ip" {
   value       = data.aws_instance.server.private_ip
 }
 
-output "worker_public_ips" {
-  description = "Public IPs of K3s worker nodes"
-  value       = aws_instance.worker[*].public_ip
+output "workers" {
+  description = "K3s worker nodes by role"
+  value = {
+    for role, w in aws_instance.worker : role => {
+      id         = w.id
+      public_ip  = w.public_ip
+      private_ip = w.private_ip
+    }
+  }
 }
 
 output "security_group_id" {

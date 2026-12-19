@@ -56,6 +56,8 @@ spec:
       labels:
         app: grafana
     spec:
+      nodeSelector:
+        nexus/monitoring: "true"
       securityContext:
         runAsNonRoot: true
         runAsUser: 472
