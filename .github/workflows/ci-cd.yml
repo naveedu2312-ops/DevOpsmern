@@ -1,0 +1,553 @@
+name: Nexus TaskFlow CI/CD
+
+# Every push runs: tests -> IaC validation -> Trivy (repo) -> build + Trivy (images)
+# -> publish to GHCR -> Playwright E2E against the published images.
+# Pushes to main additionally run: Terraform -> Ansible (K3s deploy) ->
+# Playwright smoke tests on EC2 -> automatic rollback if smoke tests fail.
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  NODE_VERSION: '22'
+  TF_VERSION: '1.10.5'
+  REGISTRY: ghcr.io
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  EC2_PUBLIC_IP: ${{ vars.EC2_PUBLIC_IP || '98.94.87.70' }}
+  WORKER_COUNT: ${{ vars.WORKER_COUNT || '0' }}
+
+jobs:
+  # ---------------------------------------------------------------- 1. TEST
+  backend-test:
+    name: Backend - build & unit/API tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: TypeScript build
+        run: npm run build
+      - name: Unit & API tests (Vitest + Supertest)
+        run: npm run test:ci
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: backend-test-report
+          path: backend/reports/
+          if-no-files-found: warn
+
+  frontend-build:
+    name: Frontend - type-check & build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+
+  iac-validate:
+    name: IaC - Terraform, Ansible & K8s validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: terraform fmt
+        run: terraform -chdir=terraform fmt -check -recursive -diff
+      - name: terraform validate
+        run: |
+          terraform -chdir=terraform init -backend=false -input=false
+          terraform -chdir=terraform validate
+      - name: Ansible syntax check
+        run: |
+          pipx install ansible-core >/dev/null 2>&1 || pip install --user ansible-core
+          cd ansible
+          printf '[k3s_server]\nlocalhost\n[k3s_agents]\n' > inventory.ini
+          ansible-playbook --syntax-check playbook.yml
+          ansible-playbook --syntax-check rollback.yml
+      - name: Render K8s manifests (kustomize)
+        run: |
+          chmod +x scripts/render-k8s.sh
+          scripts/render-k8s.sh ghcr.io/example/backend ghcr.io/example/frontend validate out/rendered.yaml
+      - name: Validate K8s schemas (kubeconform)
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz kubeconform
+          ./kubeconform -strict -summary out/rendered.yaml
+
+  # ----------------------------------------------------- 2. SECURITY (REPO)
+  trivy-repo:
+    name: Security - Trivy repo scan (deps, secrets, IaC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Dependency + secret scan (report)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: CRITICAL,HIGH,MEDIUM
+          format: table
+          output: trivy-fs-report.txt
+          exit-code: '0'
+      - name: IaC misconfiguration scan - Terraform/K8s/Dockerfiles (report)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: CRITICAL,HIGH,MEDIUM
+          format: table
+          output: trivy-config-report.txt
+          exit-code: '0'
+      - name: SARIF for GitHub code scanning
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          format: sarif
+          output: trivy-repo.sarif
+          exit-code: '0'
+      - name: Upload SARIF
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          sarif_file: trivy-repo.sarif
+          category: trivy-repo
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: security-report-repo
+          path: trivy-*.txt
+      - name: GATE - fail on CRITICAL fixable vulnerabilities or leaked secrets
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: '1'
+
+  # ------------------------------------- 3. BUILD + SECURITY (IMAGES) + PUBLISH
+  build-scan-publish:
+    name: Docker - build, Trivy gate, publish (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [backend-test, frontend-build, iac-validate, trivy-repo]
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+    strategy:
+      fail-fast: true
+      matrix:
+        service: [backend, frontend]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Image name (lower-case for GHCR)
+        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}-${{ matrix.service }}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ./${{ matrix.service }}
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+      - name: Trivy image scan - full report
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: CRITICAL,HIGH,MEDIUM
+          format: table
+          output: trivy-image-${{ matrix.service }}.txt
+          exit-code: '0'
+      - name: Trivy image scan - SARIF
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          format: sarif
+          output: trivy-image-${{ matrix.service }}.sarif
+          exit-code: '0'
+      - name: Upload SARIF
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          sarif_file: trivy-image-${{ matrix.service }}.sarif
+          category: trivy-image-${{ matrix.service }}
+      - name: Upload image report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: security-report-image-${{ matrix.service }}
+          path: trivy-image-${{ matrix.service }}.txt
+      - name: GATE - fail on CRITICAL fixable vulnerabilities in the image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: '1'
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish scanned image (immutable SHA tag)
+        if: github.event_name != 'pull_request'
+        run: docker push "${IMAGE}:${{ github.sha }}"
+
+  # ------------------------------------------------- 4. E2E (PRE-DEPLOY GATE)
+  e2e:
+    name: Playwright E2E - published images on docker compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [build-scan-publish]
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Image names
+        run: |
+          echo "BACKEND_IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}-backend:${{ github.sha }}" >> "$GITHUB_ENV"
+          echo "FRONTEND_IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}-frontend:${{ github.sha }}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Start stack from published images
+        env:
+          POSTGRES_PASSWORD: ci_only_password
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml pull backend frontend
+          docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --no-build --wait --wait-timeout 180 postgres backend frontend
+          docker compose ps
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install Playwright
+        working-directory: tests
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Run E2E tests
+        working-directory: tests
+        env:
+          PLAYWRIGHT_BASE_URL: http://localhost:3000
+          API_BASE_URL: http://localhost:4000
+        run: npx playwright test
+      - name: Container logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=200
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: playwright-report-e2e
+          path: |
+            tests/playwright-report/
+            tests/test-results/
+
+  # --------------------------------------------------- 5. INFRA (TERRAFORM)
+  terraform:
+    name: Terraform - provision AWS infrastructure
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [e2e]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    concurrency:
+      group: production-infra
+      cancel-in-progress: false
+    outputs:
+      server_ip: ${{ steps.out.outputs.server_ip }}
+      worker_ips: ${{ steps.out.outputs.worker_ips }}
+    defaults:
+      run:
+        working-directory: terraform
+    env:
+      TF_IN_AUTOMATION: 'true'
+      TF_VAR_aws_region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      TF_VAR_server_public_ip: ${{ vars.EC2_PUBLIC_IP || '98.94.87.70' }}
+      TF_VAR_worker_count: ${{ vars.WORKER_COUNT || '0' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check required secrets
+        env:
+          K1: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          K2: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          [ -n "$K1" ] && [ -n "$K2" ] || { echo "::error::AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY repository secrets are not set"; exit 1; }
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Bootstrap remote state bucket (idempotent)
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="nexus-taskflow-tfstate-${ACCOUNT}"
+          echo "TF_STATE_BUCKET=${BUCKET}" >> "$GITHUB_ENV"
+          if ! aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then
+            if [ "$AWS_REGION" = "us-east-1" ]; then
+              aws s3api create-bucket --bucket "$BUCKET"
+            else
+              aws s3api create-bucket --bucket "$BUCKET" --create-bucket-configuration LocationConstraint="$AWS_REGION"
+            fi
+            aws s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled
+            aws s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration \
+              BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+            echo "Created state bucket"
+          else
+            echo "State bucket exists"
+          fi
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: terraform init
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=nexus-taskflow/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="use_lockfile=true" \
+            -backend-config="encrypt=true"
+      - name: terraform plan
+        run: |
+          terraform plan -input=false -no-color -out=tfplan | tee plan.txt
+          echo '### Terraform plan' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^(Plan:|No changes)|will be (created|destroyed|updated|replaced)|must be replaced' plan.txt >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Safety check - never destroy or replace the existing server
+        run: |
+          terraform show -json tfplan > plan.json
+          BAD=$(jq -r '[(.resource_changes // [])[] | select((.change.actions|index("delete")) and (.type=="aws_instance") and (.name!="worker"))] | length' plan.json)
+          if [ "$BAD" != "0" ]; then echo "::error::Plan would delete/replace a non-worker instance - aborting"; exit 1; fi
+      - name: terraform apply
+        run: terraform apply -input=false -auto-approve tfplan
+      - name: Export outputs
+        id: out
+        run: |
+          echo "server_ip=$(terraform output -raw server_public_ip)" >> "$GITHUB_OUTPUT"
+          echo "worker_ips=$(terraform output -json worker_public_ips | jq -c .)" >> "$GITHUB_OUTPUT"
+          terraform output
+      - name: Upload plan
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: terraform-plan
+          path: terraform/plan.txt
+          if-no-files-found: ignore
+
+  # ---------------------------------------------- 6. CONFIGURE + DEPLOY (ANSIBLE)
+  deploy:
+    name: Ansible - configure K3s & deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [terraform]
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    env:
+      SERVER_IP: ${{ needs.terraform.outputs.server_ip }}
+      WORKER_IPS: ${{ needs.terraform.outputs.worker_ips }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check required secrets
+        env:
+          S1: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          S2: ${{ secrets.POSTGRES_PASSWORD }}
+          S3: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$S1" ] || missing="$missing EC2_SSH_PRIVATE_KEY"
+          [ -n "$S2" ] || missing="$missing POSTGRES_PASSWORD"
+          [ -n "$S3" ] || missing="$missing GRAFANA_ADMIN_PASSWORD"
+          [ -z "$missing" ] || { echo "::error::Missing repository secrets:$missing"; exit 1; }
+      - name: Install Ansible
+        run: |
+          command -v ansible-playbook || pipx install ansible-core
+          ansible --version | head -1
+      - name: SSH key
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/ec2.pem
+          chmod 600 ~/.ssh/ec2.pem
+      - name: Generate inventory from Terraform outputs
+        working-directory: ansible
+        run: |
+          {
+            echo "[k3s_server]"
+            echo "${SERVER_IP} ansible_user=ubuntu"
+            echo "[k3s_agents]"
+            echo "${WORKER_IPS:-[]}" | jq -r '.[]' | sed 's/$/ ansible_user=ubuntu/'
+            echo "[all:vars]"
+            echo "ansible_ssh_private_key_file=~/.ssh/ec2.pem"
+          } > inventory.ini
+          cat inventory.ini
+      - name: Render manifests for this commit
+        run: |
+          chmod +x scripts/render-k8s.sh
+          R="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          scripts/render-k8s.sh "${R}-backend" "${R}-frontend" "${{ github.sha }}" out/rendered.yaml
+      - name: Run Ansible playbook
+        working-directory: ansible
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ansible-playbook playbook.yml -e "rendered_manifest=${GITHUB_WORKSPACE}/out/rendered.yaml"
+      - name: Upload deployed manifests
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: deployed-manifests
+          path: out/rendered.yaml
+          if-no-files-found: ignore
+
+  # ------------------------------------------- 7. POST-DEPLOY VERIFICATION
+  smoke:
+    name: Playwright smoke + monitoring checks on EC2
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [terraform, deploy]
+    env:
+      SERVER_IP: ${{ needs.terraform.outputs.server_ip }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install Playwright
+        working-directory: tests
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Playwright against production
+        working-directory: tests
+        env:
+          PLAYWRIGHT_BASE_URL: http://${{ env.SERVER_IP }}:30080
+        run: npx playwright test
+      - name: Grafana is healthy
+        run: |
+          curl -fsS --retry 10 --retry-delay 6 --retry-all-errors "http://${SERVER_IP}:30030/api/health" | tee grafana-health.json
+          jq -e '.database == "ok"' grafana-health.json
+      - name: Prometheus is scraping the backend
+        run: |
+          for i in $(seq 1 12); do
+            curl -fsS "http://${SERVER_IP}:30090/api/v1/targets?state=active" > targets.json && \
+            UP=$(jq '[.data.activeTargets[] | select(.labels.job=="nexus-taskflow-backend" and .health=="up")] | length' targets.json) && \
+            [ "$UP" -ge 1 ] && break
+            echo "waiting for backend targets... ($i)"; sleep 10
+          done
+          jq -r '.data.activeTargets[] | "\(.labels.job)\t\(.scrapeUrl)\t\(.health)"' targets.json | tee prometheus-targets.txt
+          [ "$UP" -ge 1 ] || { echo "::error::Prometheus has no healthy backend target"; exit 1; }
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Live environment"
+            echo "| Service | URL |"
+            echo "|---|---|"
+            echo "| App | http://${SERVER_IP}:30080 |"
+            echo "| Grafana | http://${SERVER_IP}:30030 |"
+            echo "| Prometheus | http://${SERVER_IP}:30090 |"
+            echo
+            echo "### Prometheus targets"
+            echo '```'; cat prometheus-targets.txt 2>/dev/null; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload smoke report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: playwright-report-production
+          path: |
+            tests/playwright-report/
+            tests/test-results/
+            grafana-health.json
+            prometheus-targets.txt
+
+  # ------------------------------------------------------------ 8. ROLLBACK
+  rollback:
+    name: Rollback on failed deployment
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [terraform, deploy, smoke]
+    if: always() && needs.terraform.result == 'success' && (needs.deploy.result == 'failure' || needs.smoke.result == 'failure')
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Ansible
+        run: command -v ansible-playbook || pipx install ansible-core
+      - name: SSH key + inventory
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          SERVER_IP: ${{ needs.terraform.outputs.server_ip }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/ec2.pem
+          chmod 600 ~/.ssh/ec2.pem
+          printf '[k3s_server]\n%s ansible_user=ubuntu ansible_ssh_private_key_file=~/.ssh/ec2.pem\n[k3s_agents]\n' "$SERVER_IP" > ansible/inventory.ini
+      - name: Roll back to previous revision
+        working-directory: ansible
+        run: ansible-playbook rollback.yml
+      - name: Mark pipeline failed
+        run: |
+          echo "::error::Deployment verification failed - application was rolled back to the previous revision"
+          exit 1

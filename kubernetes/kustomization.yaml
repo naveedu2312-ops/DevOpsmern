@@ -1,0 +1,45 @@
+# Rendered by scripts/render-k8s.sh in CI (kubectl kustomize).
+# Image names/tags below are placeholders that the pipeline replaces with the
+# exact GHCR image + commit SHA that passed tests and the Trivy gate.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - postgres-pvc.yaml
+  - postgres-deployment.yaml
+  - postgres-service.yaml
+  - backend-deployment.yaml
+  - backend-service.yaml
+  - frontend-deployment.yaml
+  - frontend-service.yaml
+  - monitoring/namespace.yaml
+  - monitoring/prometheus.yaml
+  - monitoring/node-exporter.yaml
+  - monitoring/grafana.yaml
+
+generatorOptions:
+  disableNameSuffixHash: false
+
+configMapGenerator:
+  - name: postgres-init
+    namespace: nexus-taskflow
+    files:
+      - init.sql=files/init.sql
+  - name: prometheus-config
+    namespace: monitoring
+    files:
+      - prometheus.yml=monitoring/prometheus-k8s.yml
+  - name: grafana-dashboards
+    namespace: monitoring
+    files:
+      - nexus-taskflow.json=files/nexus-taskflow.json
+
+images:
+  - name: nexus-taskflow-backend
+    newName: IMAGE_BACKEND
+    newTag: IMAGE_TAG
+  - name: nexus-taskflow-frontend
+    newName: IMAGE_FRONTEND
+    newTag: IMAGE_TAG

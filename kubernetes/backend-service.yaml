@@ -3,10 +3,17 @@ kind: Service
 metadata:
   name: backend
   namespace: nexus-taskflow
+  labels:
+    app: backend
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "4000"
+    prometheus.io/path: "/metrics"
 spec:
   selector:
     app: backend
   ports:
-    - port: 4000
+    - name: http
+      port: 4000
       targetPort: 4000
   type: ClusterIP

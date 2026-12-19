@@ -1,3 +1,10 @@
-[nexus_servers]
-# Replace with the public IP output from Terraform
-203.0.113.10 ansible_user=ubuntu ansible_ssh_private_key_file=~/.ssh/id_rsa
+# Generated automatically by the pipeline from Terraform outputs.
+# For a manual run, copy to inventory.ini and adjust.
+[k3s_server]
+98.94.87.70 ansible_user=ubuntu
+
+[k3s_agents]
+# worker public IPs (only when worker_count > 0)
+
+[all:vars]
+ansible_ssh_private_key_file=~/.ssh/Devopsfinal.pem

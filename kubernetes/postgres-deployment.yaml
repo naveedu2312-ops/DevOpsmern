@@ -3,8 +3,12 @@ kind: Deployment
 metadata:
   name: postgres
   namespace: nexus-taskflow
+  labels:
+    app: postgres
 spec:
   replicas: 1
+  strategy:
+    type: Recreate # ReadWriteOnce volume: never run two DB pods at once
   selector:
     matchLabels:
       app: postgres
@@ -18,25 +22,41 @@ spec:
           image: postgres:16-alpine
           ports:
             - containerPort: 5432
-          envFrom:
-            - configMapRef:
-                name: nexus-config
-            - secretRef:
-                name: nexus-secrets
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef: { name: nexus-config, key: POSTGRES_DB }
+            - name: POSTGRES_USER
+              valueFrom:
+                configMapKeyRef: { name: nexus-config, key: POSTGRES_USER }
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: nexus-secrets, key: POSTGRES_PASSWORD }
           volumeMounts:
             - name: postgres-storage
               mountPath: /var/lib/postgresql/data
+            - name: init-sql
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
           readinessProbe:
             exec:
-              command: ["pg_isready", "-U", "nexus", "-d", "nexus_taskflow"]
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             exec:
-              command: ["pg_isready", "-U", "nexus", "-d", "nexus_taskflow"]
-            initialDelaySeconds: 15
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 30
             periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: "1", memory: 1Gi }
       volumes:
         - name: postgres-storage
           persistentVolumeClaim:
             claimName: postgres-pvc
+        - name: init-sql
+          configMap:
+            name: postgres-init

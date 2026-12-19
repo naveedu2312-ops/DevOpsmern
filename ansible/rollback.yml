@@ -1,0 +1,30 @@
+---
+# Roll the application back to the previous ReplicaSet revision.
+# Triggered automatically by the pipeline when post-deploy smoke tests fail.
+- name: Roll back Nexus TaskFlow application
+  hosts: k3s_server
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Undo last rollout of backend and frontend
+      ansible.builtin.command: "k3s kubectl -n nexus-taskflow rollout undo deployment/{{ item }}"
+      loop: [backend, frontend]
+      register: undo
+      failed_when: undo.rc != 0 and 'no rollout history' not in undo.stderr
+      changed_when: undo.rc == 0
+
+    - name: Wait for rolled-back pods
+      ansible.builtin.command: "k3s kubectl -n nexus-taskflow rollout status deployment/{{ item }} --timeout=180s"
+      loop: [backend, frontend]
+      changed_when: false
+
+    - name: Show images now running
+      ansible.builtin.command: >-
+        k3s kubectl -n nexus-taskflow get deploy -o
+        custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image
+      register: imgs
+      changed_when: false
+
+    - name: Running images after rollback
+      ansible.builtin.debug:
+        var: imgs.stdout_lines

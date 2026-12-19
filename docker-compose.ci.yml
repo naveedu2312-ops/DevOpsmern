@@ -1,0 +1,11 @@
+# CI override: run the stack from the exact images that passed the Trivy gate
+# (pulled from GHCR) instead of building locally.
+#   BACKEND_IMAGE=ghcr.io/...-backend:<sha> FRONTEND_IMAGE=ghcr.io/...-frontend:<sha> \
+#   docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --no-build --wait postgres backend frontend
+services:
+  backend:
+    image: ${BACKEND_IMAGE:?set BACKEND_IMAGE}
+    pull_policy: missing
+  frontend:
+    image: ${FRONTEND_IMAGE:?set FRONTEND_IMAGE}
+    pull_policy: missing

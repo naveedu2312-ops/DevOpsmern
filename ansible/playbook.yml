@@ -1,44 +1,222 @@
 ---
-- name: Configure Ubuntu Server for Nexus TaskFlow (Docker + K3s)
-  hosts: nexus_servers
+# Nexus TaskFlow - server configuration + K3s deployment.
+# Run by GitHub Actions; inventory is generated from Terraform outputs.
+#
+# Required extra-vars:   rendered_manifest (path to scripts/render-k8s.sh output)
+# Required environment:  POSTGRES_PASSWORD, GRAFANA_ADMIN_PASSWORD, GHCR_USER, GHCR_TOKEN
+
+- name: Base configuration for all cluster nodes
+  hosts: all
   become: true
-
+  gather_facts: true
   tasks:
-    - name: Update apt cache and install base packages
-      apt:
-        update_cache: true
-        name:
-          - curl
-          - git
-          - ca-certificates
-          - gnupg
-          - ufw
+    - name: Wait for SSH / cloud-init to finish
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Install base packages
+      ansible.builtin.apt:
+        name: [curl, ca-certificates, gnupg, jq]
         state: present
+        update_cache: true
+        cache_valid_time: 3600
 
-    - name: Install Docker using official convenience script
-      shell: curl -fsSL https://get.docker.com | sh
+- name: K3s server
+  hosts: k3s_server
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Check whether K3s is already installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s
+      register: k3s_bin
+
+    - name: Install K3s server (only when absent - existing installs are preserved)
+      ansible.builtin.shell: |
+        set -o pipefail
+        curl -sfL https://get.k3s.io | \
+          INSTALL_K3S_CHANNEL=stable \
+          INSTALL_K3S_EXEC="server --write-kubeconfig-mode 644 --disable traefik --node-external-ip {{ ansible_host }}" \
+          sh -
       args:
-        creates: /usr/bin/docker
-
-    - name: Ensure Docker service is started and enabled
-      systemd:
-        name: docker
-        state: started
-        enabled: true
-
-    - name: Add ubuntu user to docker group
-      user:
-        name: ubuntu
-        groups: docker
-        append: true
-
-    - name: Install K3s (lightweight Kubernetes)
-      shell: curl -sfL https://get.k3s.io | sh -
-      args:
-        creates: /usr/local/bin/k3s
+        executable: /bin/bash
+      when: not k3s_bin.stat.exists
 
     - name: Ensure K3s service is running
-      systemd:
+      ansible.builtin.systemd:
         name: k3s
         state: started
         enabled: true
+
+    - name: Wait for the Kubernetes API and node to be Ready
+      ansible.builtin.command: k3s kubectl wait --for=condition=Ready node --all --timeout=30s
+      register: node_ready
+      retries: 20
+      delay: 10
+      until: node_ready.rc == 0
+      changed_when: false
+
+    - name: Read cluster join token
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      register: k3s_token_raw
+      no_log: true
+
+    - name: Remember join token and server address for agents
+      ansible.builtin.set_fact:
+        k3s_join_token: "{{ k3s_token_raw.content | b64decode | trim }}"
+        k3s_server_ip: "{{ ansible_default_ipv4.address }}"
+      no_log: true
+
+- name: K3s agents (only when Terraform created workers)
+  hosts: k3s_agents
+  become: true
+  gather_facts: true
+  vars:
+    server_host: "{{ groups['k3s_server'][0] }}"
+  tasks:
+    - name: Check whether K3s agent is already installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s
+      register: k3s_agent_bin
+
+    - name: Join node to the cluster
+      ansible.builtin.shell: |
+        set -o pipefail
+        curl -sfL https://get.k3s.io | INSTALL_K3S_CHANNEL=stable sh -s - agent
+      args:
+        executable: /bin/bash
+      environment:
+        K3S_URL: "https://{{ hostvars[server_host].k3s_server_ip }}:6443"
+        K3S_TOKEN: "{{ hostvars[server_host].k3s_join_token }}"
+      when: not k3s_agent_bin.stat.exists
+      no_log: true
+
+- name: Deploy Nexus TaskFlow + monitoring to K3s
+  hosts: k3s_server
+  become: true
+  gather_facts: false
+  vars:
+    kubectl: k3s kubectl
+    manifest_dest: /opt/nexus-taskflow/rendered.yaml
+    pg_password: "{{ lookup('ansible.builtin.env', 'POSTGRES_PASSWORD') }}"
+    grafana_password: "{{ lookup('ansible.builtin.env', 'GRAFANA_ADMIN_PASSWORD') }}"
+    ghcr_user: "{{ lookup('ansible.builtin.env', 'GHCR_USER') }}"
+    ghcr_token: "{{ lookup('ansible.builtin.env', 'GHCR_TOKEN') }}"
+  tasks:
+    - name: Fail early if a required secret is missing
+      ansible.builtin.assert:
+        that:
+          - pg_password | length > 0
+          - grafana_password | length > 0
+          - ghcr_token | length > 0
+        fail_msg: "POSTGRES_PASSWORD / GRAFANA_ADMIN_PASSWORD / GHCR_TOKEN must be set"
+      no_log: true
+
+    - name: Wait until every node (including new workers) is Ready
+      ansible.builtin.command: "{{ kubectl }} wait --for=condition=Ready node --all --timeout=30s"
+      register: all_ready
+      retries: 20
+      delay: 10
+      until: all_ready.rc == 0
+      changed_when: false
+
+    - name: Create namespaces
+      ansible.builtin.shell: |
+        set -o pipefail
+        for ns in nexus-taskflow monitoring; do
+          {{ kubectl }} create namespace "$ns" --dry-run=client -o yaml | {{ kubectl }} apply -f -
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Create/refresh application secret
+      ansible.builtin.shell: |
+        set -o pipefail
+        {{ kubectl }} -n nexus-taskflow create secret generic nexus-secrets \
+          --from-literal=POSTGRES_PASSWORD="$PGPW" \
+          --from-literal=DATABASE_URL="postgresql://nexus:$PGPW_URL@postgres:5432/nexus_taskflow" \
+          --dry-run=client -o yaml | {{ kubectl }} apply -f -
+      args:
+        executable: /bin/bash
+      environment:
+        PGPW: "{{ pg_password }}"
+        PGPW_URL: "{{ pg_password | urlencode }}"
+      no_log: true
+      changed_when: false
+
+    - name: Create/refresh Grafana admin secret
+      ansible.builtin.shell: |
+        set -o pipefail
+        {{ kubectl }} -n monitoring create secret generic grafana-admin \
+          --from-literal=password="$GFPW" \
+          --dry-run=client -o yaml | {{ kubectl }} apply -f -
+      args:
+        executable: /bin/bash
+      environment:
+        GFPW: "{{ grafana_password }}"
+      no_log: true
+      changed_when: false
+
+    - name: Create/refresh GHCR image pull secret
+      ansible.builtin.shell: |
+        set -o pipefail
+        {{ kubectl }} -n nexus-taskflow create secret docker-registry ghcr-pull \
+          --docker-server=ghcr.io --docker-username="$GHU" --docker-password="$GHT" \
+          --dry-run=client -o yaml | {{ kubectl }} apply -f -
+      args:
+        executable: /bin/bash
+      environment:
+        GHU: "{{ ghcr_user }}"
+        GHT: "{{ ghcr_token }}"
+      no_log: true
+      changed_when: false
+
+    - name: Copy rendered manifests
+      ansible.builtin.copy:
+        src: "{{ rendered_manifest }}"
+        dest: "{{ manifest_dest }}"
+        mode: "0644"
+      register: manifest_copy
+
+    - name: Apply manifests
+      ansible.builtin.command: "{{ kubectl }} apply -f {{ manifest_dest }}"
+      register: apply_out
+      changed_when: "'configured' in apply_out.stdout or 'created' in apply_out.stdout"
+
+    - name: Show apply result
+      ansible.builtin.debug:
+        var: apply_out.stdout_lines
+
+    - name: Wait for rollouts to complete
+      ansible.builtin.command: "{{ kubectl }} -n {{ item.ns }} rollout status deployment/{{ item.name }} --timeout=300s"
+      loop:
+        - { ns: nexus-taskflow, name: postgres }
+        - { ns: nexus-taskflow, name: backend }
+        - { ns: nexus-taskflow, name: frontend }
+        - { ns: monitoring, name: prometheus }
+        - { ns: monitoring, name: grafana }
+      changed_when: false
+
+    - name: Wait for node-exporter DaemonSet
+      ansible.builtin.command: "{{ kubectl }} -n monitoring rollout status daemonset/node-exporter --timeout=180s"
+      changed_when: false
+
+    - name: Collect cluster state
+      ansible.builtin.command: "{{ kubectl }} get nodes,pods,svc,pvc -A -o wide"
+      register: cluster_state
+      changed_when: false
+
+    - name: Cluster state
+      ansible.builtin.debug:
+        var: cluster_state.stdout_lines
+
+    - name: In-cluster health check of the API through the frontend NodePort
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:30080/health"
+        return_content: true
+      register: health
+      retries: 12
+      delay: 5
+      until: health.status == 200 and (health.json.status | default('')) == 'ok'
