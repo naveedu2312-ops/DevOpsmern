@@ -343,11 +343,23 @@ jobs:
           K2: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         run: |
           [ -n "$K1" ] && [ -n "$K2" ] || { echo "::error::AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY repository secrets are not set"; exit 1; }
-      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
+      - name: Configure AWS credentials (whitespace-safe, with diagnostics)
+        env:
+          K1: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          K2: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          K1=$(printf '%s' "$K1" | tr -d '[:space:]')
+          K2=$(printf '%s' "$K2" | tr -d '[:space:]')
+          echo "::add-mask::$K1"; echo "::add-mask::$K2"
+          # Diagnostics only - lengths/prefix shape, never the values
+          echo "Access key ID: length ${#K1}, AKIA/ASIA prefix: $([[ $K1 =~ ^A(KI|SI)A ]] && echo yes || echo no)"
+          echo "Secret key:    length ${#K2}, looks like a key ID: $([[ $K2 =~ ^A(KI|SI)A ]] && echo yes || echo no)"
+          [[ $K2 =~ ^A(KI|SI)A ]] && echo "::warning::AWS secrets look swapped (secret key starts like an access key ID)"
+          { echo "AWS_ACCESS_KEY_ID=$K1"; echo "AWS_SECRET_ACCESS_KEY=$K2"; echo "AWS_DEFAULT_REGION=$AWS_REGION"; } >> "$GITHUB_ENV"
+      - name: Verify AWS identity
+        run: |
+          aws sts get-caller-identity --query Arn --output text || {
+            echo "::error::AWS rejected the credentials. Re-create the access key in IAM and paste both values again (ID = 20 chars, secret = 40 chars)."; exit 1; }
       - name: Bootstrap remote state bucket (idempotent)
         run: |
           ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
