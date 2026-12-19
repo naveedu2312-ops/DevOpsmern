@@ -142,6 +142,14 @@ jobs:
           format: sarif
           output: trivy-repo.sarif
           exit-code: '0'
+      - name: Print reports (log + job summary)
+        if: always()
+        run: |
+          for f in trivy-fs-report.txt trivy-config-report.txt; do echo "===== $f"; cat "$f" 2>/dev/null; done
+          {
+            echo "### Trivy repo scan (CRITICAL/HIGH/MEDIUM)"
+            echo '```'; grep -E "^Total:|^[a-zA-Z].*\((npm|dockerfile|terraform|kubernetes|secret)\)" trivy-fs-report.txt trivy-config-report.txt 2>/dev/null | head -60; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload SARIF
         if: always()
         continue-on-error: true
@@ -219,6 +227,14 @@ jobs:
         with:
           sarif_file: trivy-image-${{ matrix.service }}.sarif
           category: trivy-image-${{ matrix.service }}
+      - name: Print image report (log + job summary)
+        if: always()
+        run: |
+          cat trivy-image-${{ matrix.service }}.txt
+          {
+            echo "### Trivy image scan: ${{ matrix.service }}"
+            echo '```'; grep -E "^Total:|^\S.*\((alpine|node-pkg|debian)" trivy-image-${{ matrix.service }}.txt | head -30; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload image report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
