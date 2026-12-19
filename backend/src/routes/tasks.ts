@@ -1,7 +1,7 @@
-import { Router } from 'express';
+import { safeRouter } from '../middleware/async.js';
 import { query } from '../db/pool.js';
 import { taskSchema } from '../validation.js';
-export const tasksRouter = Router();
+export const tasksRouter = safeRouter();
 const select=`SELECT t.*, p.name project_name FROM tasks t LEFT JOIN projects p ON p.id=t.project_id`;
 tasksRouter.get('/', async (req,res) => { const search=String(req.query.search||''); const status=String(req.query.status||''); const priority=String(req.query.priority||''); const {rows}=await query(`${select} WHERE ($1='' OR t.title ILIKE '%' || $1 || '%') AND ($2='' OR t.status=$2) AND ($3='' OR t.priority=$3) ORDER BY t.due_date NULLS LAST, t.created_at DESC`,[search,status,priority]); res.json(rows); });
 tasksRouter.get('/:id', async (req,res) => { const {rows}=await query(`${select} WHERE t.id=$1`,[req.params.id]); if(!rows[0]) return res.status(404).json({error:'Task not found'}); res.json(rows[0]); });
