@@ -42,6 +42,47 @@
         executable: /bin/bash
       when: not k3s_bin.stat.exists
 
+    - name: Host network diagnostics (firewall state before K3s networking checks)
+      ansible.builtin.shell: |
+        echo "OS: $(. /etc/os-release; echo $PRETTY_NAME)  kernel: $(uname -r)"
+        echo "k3s: $(k3s --version 2>/dev/null | head -1)"
+        echo "ufw: $(ufw status 2>/dev/null | head -1 || echo not-installed)"
+        echo "docker: $(systemctl is-active docker 2>/dev/null || echo absent)"
+        echo "FORWARD policy: $(iptables -S FORWARD 2>/dev/null | head -1)"
+        echo "nft tables: $(nft list tables 2>/dev/null | tr '\n' ' ')"
+      args:
+        executable: /bin/bash
+      register: hostdiag
+      changed_when: false
+      failed_when: false
+
+    - name: Show host network diagnostics
+      ansible.builtin.debug:
+        var: hostdiag.stdout_lines
+
+    - name: Allow K3s pod/service networks through UFW (only if UFW is active)
+      ansible.builtin.shell: |
+        ufw allow from 10.42.0.0/16 comment 'k3s pods'
+        ufw allow from 10.43.0.0/16 comment 'k3s services'
+        ufw default allow routed
+        ufw reload
+      when: "'Status: active' in hostdiag.stdout"
+      register: ufw_fix
+
+    - name: Accept forwarded traffic for K3s networks (Docker sets FORWARD policy to DROP)
+      ansible.builtin.shell: |
+        changed=0
+        for net in 10.42.0.0/16 10.43.0.0/16; do
+          for dir in -s -d; do
+            iptables -C FORWARD $dir $net -j ACCEPT 2>/dev/null || { iptables -I FORWARD 1 $dir $net -j ACCEPT; changed=1; }
+          done
+        done
+        echo "changed=$changed"
+      args:
+        executable: /bin/bash
+      register: fwd_fix
+      changed_when: "'changed=1' in fwd_fix.stdout"
+
     - name: Ensure K3s service is running
       ansible.builtin.systemd:
         name: k3s
@@ -54,6 +95,25 @@
       retries: 20
       delay: 10
       until: node_ready.rc == 0
+      changed_when: false
+
+    - name: Restart stuck system pods after network fixes
+      ansible.builtin.command: k3s kubectl -n kube-system delete pod -l '{{ item }}' --wait=false
+      loop: ["k8s-app=kube-dns", "app=local-path-provisioner", "k8s-app=metrics-server"]
+      when: (ufw_fix is changed) or (fwd_fix is changed)
+      changed_when: true
+      failed_when: false
+
+    - name: Wait for CoreDNS and the storage provisioner (pods must reach the API)
+      ansible.builtin.shell: |
+        k3s kubectl -n kube-system wait --for=condition=Ready pod -l k8s-app=kube-dns --timeout=20s &&
+        k3s kubectl -n kube-system wait --for=condition=Ready pod -l app=local-path-provisioner --timeout=20s
+      args:
+        executable: /bin/bash
+      register: sys_ready
+      retries: 15
+      delay: 10
+      until: sys_ready.rc == 0
       changed_when: false
 
     - name: Read cluster join token
