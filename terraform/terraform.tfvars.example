@@ -1,5 +1,5 @@
-aws_region     = "us-east-1"
-project_name   = "nexus-taskflow"
-instance_type  = "t3.small"
-key_name       = ""
-allowed_ssh_cidr = "0.0.0.0/0"
+aws_region       = "us-east-1"
+project_name     = "nexus-taskflow"
+server_public_ip = "98.94.87.70"
+key_name         = "Devopsfinal"
+worker_count     = 0

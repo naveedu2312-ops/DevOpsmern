@@ -112,4 +112,46 @@ describe('Nexus TaskFlow API', () => {
       expect(res.body[0].name).toBe('Platform Core');
     });
   });
+
+  describe('Regression: issues found by the Playwright E2E gate', () => {
+    it('POST /api/tasks accepts the UI payload (null description, YYYY-MM-DD due date)', async () => {
+      mockQuery.mockResolvedValue({ rows: [{ id: 7, title: 'From UI', description: '', due_date: '2026-12-31' }] });
+      const res = await request(app)
+        .post('/api/tasks')
+        .send({ title: 'From UI', description: null, status: 'pending', priority: 'high', project_id: null, due_date: '2026-12-31' });
+      expect(res.status).toBe(201);
+      const insertParams = mockQuery.mock.calls[0][1] as unknown[];
+      expect(insertParams[2]).toBe(''); // null description stored as empty string
+      expect(insertParams[5]).toBe('2026-12-31');
+    });
+
+    it('invalid task body returns 400 instead of crashing the process', async () => {
+      const res = await request(app).post('/api/tasks').send({ title: '' });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Validation failed');
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    it('database errors return 500 instead of crashing the process', async () => {
+      mockQuery.mockRejectedValueOnce(new Error('connection refused'));
+      const res = await request(app).get('/api/tasks');
+      expect(res.status).toBe(500);
+    });
+
+    it('GET /api/dashboard/stats matches the frontend DashboardStats contract', async () => {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ total: 3, completed: 1, in_progress: 1, pending: 1 }] })
+        .mockResolvedValueOnce({ rows: [{ priority: 'high', count: 2 }] })
+        .mockResolvedValueOnce({ rows: [{ id: 1, title: 'Recent' }] })
+        .mockResolvedValueOnce({ rows: [{ id: 2, title: 'Due soon' }] })
+        .mockResolvedValueOnce({ rows: [{ id: 9, action: 'created', entity_type: 'task', entity_id: 1, details: 'x' }] });
+      const res = await request(app).get('/api/dashboard/stats');
+      expect(res.status).toBe(200);
+      expect(Object.keys(res.body).sort()).toEqual(
+        ['priorityDistribution', 'recentActivity', 'recentTasks', 'summary', 'upcomingDeadlines'].sort(),
+      );
+      expect(res.body.summary.total).toBe(3);
+      expect(res.body.recentActivity[0].details).toBe('x');
+    });
+  });
 });

@@ -8,4 +8,6 @@ data:
   PORT: "4000"
   POSTGRES_DB: "nexus_taskflow"
   POSTGRES_USER: "nexus"
+  # The frontend's nginx proxies /api to the backend on the same origin,
+  # so the browser never calls the API cross-origin; no extra origins allowed.
   CORS_ORIGIN: "http://localhost:3000"

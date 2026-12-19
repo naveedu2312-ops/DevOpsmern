@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.6.0"
+  required_version = ">= 1.10.0"
 
   required_providers {
     aws = {
@@ -7,12 +7,114 @@ terraform {
       version = "~> 5.0"
     }
   }
+
+  # Remote state in S3 with native lockfile locking. Bucket/key/region are
+  # supplied at `terraform init -backend-config=...` time by the pipeline.
+  backend "s3" {}
 }
 
 provider "aws" {
   region = var.aws_region
+
+  default_tags {
+    tags = {
+      Project   = var.project_name
+      ManagedBy = "terraform"
+    }
+  }
 }
 
+# ---------------------------------------------------------------------------
+# Existing K3s server: looked up (read-only), never created or replaced.
+# ---------------------------------------------------------------------------
+data "aws_instance" "server" {
+  filter {
+    name   = "ip-address"
+    values = [var.server_public_ip]
+  }
+
+  filter {
+    name   = "instance-state-name"
+    values = ["running"]
+  }
+}
+
+data "aws_subnet" "server" {
+  id = data.aws_instance.server.subnet_id
+}
+
+# ---------------------------------------------------------------------------
+# Security group for the cluster: public app/monitoring NodePorts, SSH for
+# Ansible, and unrestricted traffic between cluster members (K3s, flannel).
+# ---------------------------------------------------------------------------
+resource "aws_security_group" "k3s" {
+  name        = "${var.project_name}-k3s"
+  description = "Nexus TaskFlow K3s cluster"
+  vpc_id      = data.aws_subnet.server.vpc_id
+
+  ingress {
+    description = "SSH (key-only auth) for Ansible from GitHub Actions"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = [var.allowed_ssh_cidr]
+  }
+
+  ingress {
+    description = "Frontend NodePort"
+    from_port   = 30080
+    to_port     = 30080
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    description = "Grafana NodePort"
+    from_port   = 30030
+    to_port     = 30030
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    description = "Prometheus NodePort"
+    from_port   = 30090
+    to_port     = 30090
+    protocol    = "tcp"
+    cidr_blocks = [var.allowed_monitoring_cidr]
+  }
+
+  ingress {
+    description = "All traffic between cluster nodes"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    self        = true
+  }
+
+  egress {
+    description = "All outbound"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "${var.project_name}-k3s"
+  }
+}
+
+# Adds the cluster SG to the existing instance's primary network interface,
+# alongside whatever security groups it already has.
+resource "aws_network_interface_sg_attachment" "server" {
+  security_group_id    = aws_security_group.k3s.id
+  network_interface_id = data.aws_instance.server.network_interface_id
+}
+
+# ---------------------------------------------------------------------------
+# Optional K3s worker nodes (default 0 - each one costs money).
+# ---------------------------------------------------------------------------
 data "aws_ami" "ubuntu" {
   most_recent = true
   owners      = ["099720109477"] # Canonical
@@ -23,67 +125,28 @@ data "aws_ami" "ubuntu" {
   }
 }
 
-resource "aws_security_group" "nexus_sg" {
-  name        = "${var.project_name}-sg"
-  description = "Security group for Nexus TaskFlow server"
+resource "aws_instance" "worker" {
+  count = var.worker_count
 
-  ingress {
-    description = "SSH"
-    from_port   = 22
-    to_port     = 22
-    protocol    = "tcp"
-    cidr_blocks = [var.allowed_ssh_cidr]
+  ami                         = data.aws_ami.ubuntu.id
+  instance_type               = var.worker_instance_type
+  key_name                    = var.key_name
+  subnet_id                   = data.aws_instance.server.subnet_id
+  vpc_security_group_ids      = [aws_security_group.k3s.id]
+  associate_public_ip_address = true
+
+  metadata_options {
+    http_tokens = "required"
   }
-
-  ingress {
-    description = "HTTP"
-    from_port   = 80
-    to_port     = 80
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  ingress {
-    description = "HTTPS"
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  ingress {
-    description = "K3s NodePort"
-    from_port   = 30080
-    to_port     = 30080
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  tags = {
-    Name = "${var.project_name}-sg"
-  }
-}
-
-resource "aws_instance" "nexus_server" {
-  ami                    = data.aws_ami.ubuntu.id
-  instance_type          = var.instance_type
-  key_name               = var.key_name != "" ? var.key_name : null
-  vpc_security_group_ids = [aws_security_group.nexus_sg.id]
 
   root_block_device {
-    volume_size = 20
+    volume_size = var.worker_volume_size
     volume_type = "gp3"
+    encrypted   = true
   }
 
   tags = {
-    Name    = "${var.project_name}-server"
-    Project = var.project_name
+    Name = "${var.project_name}-worker-${count.index + 1}"
+    Role = "k3s-agent"
   }
 }

@@ -6,3 +6,13 @@ coverage/
 playwright-report/
 test-results/
 postgres-data/
+reports/
+# Terraform / Ansible local state & secrets
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+ansible/inventory.ini
+*.pem
+out/
