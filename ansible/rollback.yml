@@ -6,19 +6,35 @@
   become: true
   gather_facts: false
   tasks:
-    - name: Undo last rollout of backend and frontend
-      ansible.builtin.command: "k3s kubectl -n nexus-taskflow rollout undo deployment/{{ item }}"
+    - name: Find deployments that have a previous revision
+      ansible.builtin.shell: |
+        set -o pipefail
+        k3s kubectl -n nexus-taskflow get rs -l app={{ item }} --no-headers 2>/dev/null | wc -l
+      args:
+        executable: /bin/bash
       loop: [backend, frontend]
-      register: undo
-      failed_when: undo.rc != 0 and 'no rollout history' not in undo.stderr
-      changed_when: undo.rc == 0
+      register: revisions
+      changed_when: false
+
+    - name: Nothing to roll back to (first deployment)
+      ansible.builtin.debug:
+        msg: "{{ item.item }} has {{ item.stdout }} revision(s) - skipping rollback"
+      loop: "{{ revisions.results }}"
+      when: (item.stdout | int) < 2
+
+    - name: Undo last rollout
+      ansible.builtin.command: "k3s kubectl -n nexus-taskflow rollout undo deployment/{{ item.item }}"
+      loop: "{{ revisions.results }}"
+      when: (item.stdout | int) >= 2
 
     - name: Wait for rolled-back pods
-      ansible.builtin.command: "k3s kubectl -n nexus-taskflow rollout status deployment/{{ item }} --timeout=180s"
-      loop: [backend, frontend]
+      ansible.builtin.command: "k3s kubectl -n nexus-taskflow rollout status deployment/{{ item.item }} --timeout=180s"
+      loop: "{{ revisions.results }}"
+      when: (item.stdout | int) >= 2
       changed_when: false
 
     - name: Show images now running
+      failed_when: false
       ansible.builtin.command: >-
         k3s kubectl -n nexus-taskflow get deploy -o
         custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image
