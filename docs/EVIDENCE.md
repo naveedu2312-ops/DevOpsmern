@@ -56,6 +56,34 @@ prometheus              http://localhost:9090/metrics                 up
   backend counters include `POST / 201` and `DELETE /:id 204` produced by the
   production Playwright run.
 
+## 1b. Multi-node deployment: each service on its own instance
+
+**Run 50522268680** (commit `ca5efbd`): all 10 jobs green, rollback skipped.
+
+Terraform: `Plan: 2 to add, 0 to change, 0 to destroy` - `aws_instance.worker["app"]` and
+`aws_instance.worker["monitoring"]` (t3.small). Existing server untouched.
+
+```
+app        -> ip-172-31-31-181 (172.31.31.181)   public 54.91.193.198
+data       -> ip-172-31-25-210 (172.31.25.210)   public 98.94.87.70 (server)
+monitoring -> ip-172-31-19-35  (172.31.19.35)    public 3.81.235.33
+
+NAMESPACE       SERVICE     NODE              EXPECTED-ROLE
+nexus-taskflow  frontend    ip-172-31-31-181  app OK
+nexus-taskflow  frontend    ip-172-31-31-181  app OK
+nexus-taskflow  backend     ip-172-31-31-181  app OK
+nexus-taskflow  backend     ip-172-31-31-181  app OK
+nexus-taskflow  postgres    ip-172-31-25-210  data OK
+monitoring      prometheus  ip-172-31-19-35   monitoring OK
+monitoring      grafana     ip-172-31-19-35   monitoring OK
+```
+
+Production Playwright `6 passed`; Prometheus targets up: node-exporter x3,
+kubernetes-cadvisor x3, backend x2, prometheus. Live per-node readings: CPU 2-5 %,
+memory 30-40 %. Existing tasks in PostgreSQL were preserved across the move.
+Monitoring volumes were recreated on the monitoring node (metrics history from before
+the move was not carried over).
+
 ## 2. Failure handling proven by real runs
 
 | Run | What happened | Gate behaviour |
@@ -94,6 +122,9 @@ Applied only by the pipeline (Ansible / Terraform), never by hand:
 - AWS: security group `nexus-taskflow-k3s` + attachment to the instance's network interface;
   S3 bucket `nexus-taskflow-tfstate-<account>` (versioned, public access blocked).
 
+- AWS (multi-node change): 2 x t3.small instances `nexus-taskflow-worker-app` and
+  `nexus-taskflow-worker-monitoring`, joined as K3s agents; node labels `nexus/app|data|monitoring`.
+
 Not touched: the pre-existing docker-compose stack (`nexus-*` containers) that was already
 running on the instance, and the instance's existing security groups.
 
@@ -107,6 +138,7 @@ gh run watch -R naveedu2312-ops/DevOpsmern
 # Read-only cluster diagnostics (no server changes)
 gh workflow run "Ops - cluster diagnostics (read-only)" -R naveedu2312-ops/DevOpsmern
 
-# Add 2 worker nodes (costs money - see ARCHITECTURE.md)
-gh variable set WORKER_COUNT --body 2 -R naveedu2312-ops/DevOpsmern
+# Choose which service roles get their own instance (each t3.small ~20 USD/month)
+gh variable set WORKER_ROLES --body '["app","monitoring"]' -R naveedu2312-ops/DevOpsmern
+gh variable set WORKER_ROLES --body '[]' -R naveedu2312-ops/DevOpsmern   # back to one node
 ```

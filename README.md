@@ -19,7 +19,7 @@ production and rolls back automatically if verification fails. No manual steps.
 |---|---|
 | VCS | Git + GitHub |
 | Containerization | Docker (multi-stage images, GHCR registry) |
-| Orchestration | Kubernetes - K3s |
+| Orchestration | Kubernetes - K3s (3 nodes) |
 | Automation / IaC | Terraform (S3 remote state) + Ansible |
 | CI/CD | GitHub Actions |
 | Testing | Playwright (+ Vitest/Supertest unit/API tests) |
@@ -81,8 +81,18 @@ Repository secrets (Settings -> Secrets and variables -> Actions):
 | `GRAFANA_ADMIN_PASSWORD` | Grafana admin password, injected as a K8s secret |
 
 Optional repository variables: `AWS_REGION` (default `us-east-1`), `EC2_PUBLIC_IP`
-(default `98.94.87.70`), `WORKER_COUNT` (default `0`; each worker is an extra
-m7i-flex.large, about 70 USD/month of credits).
+(default `98.94.87.70`), `WORKER_ROLES` (default `["app","monitoring"]`: one t3.small
+worker per role, about 20 USD/month each; `[]` runs everything on the server).
+
+## Cluster layout
+
+| Node | Runs |
+|---|---|
+| Server 98.94.87.70 (existing) | K3s control plane, PostgreSQL |
+| `worker-app` (t3.small, Terraform) | frontend x2, backend x2 |
+| `worker-monitoring` (t3.small, Terraform) | Prometheus, Grafana |
+
+node-exporter runs on every node. The pipeline verifies each service runs on its node.
 
 ## Running locally
 

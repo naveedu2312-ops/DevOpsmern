@@ -26,42 +26,51 @@ flowchart LR
     class S1,S2,E2E,SM gate;
 ```
 
-## 2. Runtime (AWS EC2 + K3s)
+## 2. Runtime (AWS EC2 + K3s, 3 nodes, one service role per node)
 
 ```mermaid
 flowchart TB
-    U([User browser]) -->|:30080| FE
-    OPS([Operator]) -->|:30030| GRAF
-    OPS -->|:30090| PROM
-    GHA([GitHub Actions runner]) -->|SSH :22 Ansible| NODE
+    U([User browser]) -->|:30080| NP
+    OPS([Operator]) -->|:30030 / :30090| NP
+    GHA([GitHub Actions runner]) -->|SSH :22 Ansible| SRV & APP & MON
 
-    subgraph AWS["AWS us-east-1"]
-      S3[(S3 bucket<br/>Terraform state<br/>versioned, private)]
-      SG{{Security group<br/>nexus-taskflow-k3s<br/>22, 30080, 30030, 30090}}
-      subgraph NODE["EC2 98.94.87.70 - Ubuntu 26.04 - K3s v1.37 server"]
-        subgraph NS1["namespace: nexus-taskflow"]
-          FE[frontend x2<br/>nginx + React SPA<br/>NodePort 30080]
-          BE[backend x2<br/>Express + prom-client]
-          DB[(postgres 16<br/>PVC 5Gi local-path)]
-        end
-        subgraph NS2["namespace: monitoring"]
-          PROM[Prometheus<br/>k8s service discovery<br/>PVC 5Gi]
-          GRAF[Grafana<br/>provisioned dashboard]
-          NE[node-exporter<br/>DaemonSet]
-        end
+    subgraph AWS["AWS us-east-1 - security group nexus-taskflow-k3s (22, 30080, 30030, 30090, all traffic between nodes)"]
+      S3[(S3 bucket<br/>Terraform state)]
+      subgraph SRV["Server 98.94.87.70 - existing instance<br/>K3s control plane - label nexus/data"]
+        NP{{NodePorts<br/>routed to any node}}
+        DB[(PostgreSQL 16<br/>PVC 5Gi)]
+        NE1[node-exporter]
       end
-      W1[[optional worker x0..2<br/>worker_count]]
+      subgraph APP["worker-app - t3.small (Terraform)<br/>label nexus/app"]
+        FE[frontend x2<br/>nginx + React]
+        BE[backend x2<br/>Express + prom-client]
+        NE2[node-exporter]
+      end
+      subgraph MON["worker-monitoring - t3.small (Terraform)<br/>label nexus/monitoring"]
+        PROM[Prometheus<br/>PVC 5Gi]
+        GRAF[Grafana]
+        NE3[node-exporter]
+      end
     end
     GHCR[(ghcr.io images)] -.pull.-> FE & BE
 
-    FE -->|/api /health /metrics| BE --> DB
-    PROM -->|scrape /metrics| BE
-    PROM --> NE
-    PROM -->|cAdvisor| NODE
+    NP --> FE
+    NP --> GRAF & PROM
+    FE -->|/api| BE -->|5432 over flannel VXLAN| DB
+    PROM -->|scrape| BE & NE1 & NE2 & NE3
     GRAF --> PROM
-    SG -.attached to.- NODE
-    W1 -.joins K3s.- NODE
 ```
+
+Placement is enforced with `nodeSelector` labels that Ansible applies
+(`nexus/app`, `nexus/data`, `nexus/monitoring`). A role without its own worker falls
+back to the server, so the same manifests also run on a single node
+(`WORKER_ROLES='[]'`). The pipeline fails if any service runs on the wrong node.
+
+| Node | Instance | Services | Approx. cost |
+|---|---|---|---|
+| Server `ip-172-31-25-210` (98.94.87.70) | existing, 4 GB | K3s control plane, PostgreSQL | existing |
+| `worker-app` `ip-172-31-31-181` | t3.small, 2 GB | frontend x2, backend x2 | ~20 USD/month |
+| `worker-monitoring` `ip-172-31-19-35` | t3.small, 2 GB | Prometheus, Grafana | ~20 USD/month |
 
 ## 3. Component responsibilities
 
@@ -70,7 +79,7 @@ flowchart TB
 | **Git / GitHub** (VCS) | `naveedu2312-ops/DevOpsmern` | Source of truth; every push triggers the pipeline; PR #1 introduced the pipeline |
 | **Docker** (containerization) | `backend/Dockerfile`, `frontend/Dockerfile`, `docker-compose*.yml` | Multi-stage, non-root backend, npm-free runtime; compose stack used for pre-deploy E2E |
 | **Kubernetes - K3s** (orchestration) | `kubernetes/` (Kustomize) | Deployments, Services, PVCs, ConfigMaps; rolling updates with zero unavailable pods |
-| **Terraform** (IaC) | `terraform/` | S3 remote state; looks up the existing EC2 read-only; manages the cluster security group + attachment; optional worker nodes |
+| **Terraform** (IaC) | `terraform/` | S3 remote state; looks up the existing EC2 read-only; manages the cluster security group + attachment; creates one worker instance per service role |
 | **Ansible** (config mgmt) | `ansible/playbook.yml`, `ansible/rollback.yml` | Installs/configures K3s, host network prep, creates K8s secrets from GitHub secrets, deploys, waits for rollouts, rollback |
 | **GitHub Actions** (CI/CD) | `.github/workflows/ci-cd.yml` | 11-job gated pipeline; `ops-diagnostics.yml` for read-only cluster troubleshooting |
 | **Playwright** (testing) | `tests/` | 6 E2E tests run twice: pre-deploy on the published images, post-deploy on production |
@@ -90,5 +99,6 @@ flowchart TB
   `secret.yaml` was removed.
 - **K3s advertises the private IP.** An EC2 instance cannot reach its own public IP on
   6443; advertising the public IP broke every in-cluster API client (see EVIDENCE.md).
-- **Workers default to 0.** The two-worker topology is implemented (`worker_count`
-  repository variable) but costs roughly 70 USD/month of credits per m7i-flex.large.
+- **One worker per service role, t3.small.** `WORKER_ROLES` (repository variable, default
+  `["app","monitoring"]`) controls which roles get their own instance. Moving monitoring
+  volumes to their node is automatic; the database volume is never moved automatically.
