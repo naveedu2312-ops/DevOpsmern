@@ -1,0 +1,44 @@
+name: Ops - cluster diagnostics (read-only)
+
+# Collects K3s / host networking state from the EC2 server over SSH.
+# Read-only: changes nothing on the server.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ops/diag-**']
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SERVER_IP: ${{ vars.EC2_PUBLIC_IP || '98.94.87.70' }}
+    steps:
+      - name: SSH key
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/ec2.pem && chmod 600 ~/.ssh/ec2.pem
+      - name: Collect diagnostics
+        run: |
+          ssh -i ~/.ssh/ec2.pem -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 ubuntu@"$SERVER_IP" 'sudo bash -s' <<'EOF'
+          set +e
+          s(){ echo; echo "################ $*"; }
+          s OS;            . /etc/os-release; echo "$PRETTY_NAME $(uname -r)"; free -m | head -2
+          s K3S;           k3s --version | head -1; cat /etc/rancher/k3s/config.yaml 2>/dev/null; systemctl cat k3s | grep -E 'ExecStart|server' | head
+          s NODES_PODS;    k3s kubectl get nodes -o wide; k3s kubectl get pods -A -o wide
+          s SVC_EP;        k3s kubectl get svc,endpointslices -n default
+          s HOST_TO_CLUSTERIP; curl -sk -m 5 -o /dev/null -w '%{http_code}\n' https://10.43.0.1:443/version || echo "host->ClusterIP FAILED"
+          s HOST_TO_APISERVER; curl -sk -m 5 -o /dev/null -w '%{http_code}\n' https://127.0.0.1:6443/version
+          s IPTABLES_MODES; iptables --version; ls -l /usr/sbin/iptables* 2>/dev/null | head; ls /var/lib/rancher/k3s/data/current/bin/ | grep -i iptables | head
+          s KMODS;         lsmod | grep -E 'ip_tables|iptable|nf_tables|nft_|br_netfilter|overlay|vxlan|x_tables' ; ls /lib/modules/$(uname -r)/kernel/net/ipv4/netfilter/ 2>/dev/null | grep -E 'ip_tables|iptable_nat' ; sysctl net.bridge.bridge-nf-call-iptables net.ipv4.ip_forward 2>&1
+          s NFT_KUBE_RULES; echo "nft KUBE-SERVICES chains: $(nft list ruleset 2>/dev/null | grep -c 'chain KUBE-SERVICES')"; echo "iptables-nft KUBE-SERVICES rules: $(iptables-nft-save 2>/dev/null | grep -c KUBE-SERVICES)"; echo "iptables-legacy KUBE-SERVICES rules: $(iptables-legacy-save 2>/dev/null | grep -c KUBE-SERVICES)"
+          s NAT_PREROUTING; iptables -t nat -S PREROUTING 2>&1 | head; iptables -t nat -S KUBE-SERVICES 2>&1 | head -8
+          s FILTER;        iptables -S INPUT | head -5; iptables -S FORWARD | head -12
+          s K3S_LOG_ERRORS; journalctl -u k3s --no-pager --since '-90 min' | grep -iE 'iptables|nftables|proxier|flannel|error' | grep -vE 'Watch close|context canceled' | tail -40
+          s DOCKER;        docker ps --format '{{.Names}} {{.Image}} {{.Status}}' 2>/dev/null | head; docker network ls 2>/dev/null
+          EOF
