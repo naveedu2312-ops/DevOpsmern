@@ -10,10 +10,10 @@ variable "project_name" {
   default     = "nexus-taskflow"
 }
 
-variable "server_public_ip" {
-  description = "Public IP of the existing EC2 instance that runs the K3s server"
+variable "server_name" {
+  description = "Name tag of the existing EC2 instance that runs the K3s server"
   type        = string
-  default     = "98.94.87.70"
+  default     = "DevOpsFinal"
 }
 
 variable "worker_roles" {

@@ -15,8 +15,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      SERVER_IP: ${{ vars.EC2_PUBLIC_IP || '98.94.87.70' }}
+      EC2_SERVER_NAME: ${{ vars.EC2_SERVER_NAME || 'DevOpsFinal' }}
+      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
     steps:
+      - name: Find the server's public IP (read-only AWS lookup)
+        env:
+          K1: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          K2: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          export AWS_ACCESS_KEY_ID=$(printf '%s' "$K1" | tr -d '[:space:]') AWS_SECRET_ACCESS_KEY=$(printf '%s' "$K2" | tr -d '[:space:]')
+          IP=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=${EC2_SERVER_NAME}" "Name=instance-state-name,Values=running" \
+            --query 'Reservations[].Instances[].PublicIpAddress' --output text)
+          [ -n "$IP" ] && [ "$IP" != "None" ] || { echo "::error::Server is not running"; exit 1; }
+          echo "SERVER_IP=$IP" >> "$GITHUB_ENV"; echo "Server IP: $IP"
       - name: SSH key
         env:
           SSH_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}

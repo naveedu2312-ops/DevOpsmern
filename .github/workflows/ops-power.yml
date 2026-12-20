@@ -1,0 +1,101 @@
+name: Ops - power (start / stop / status)
+
+# One click before a demo: Actions -> "Ops - power" -> Run workflow -> start.
+# Starts all cluster instances and waits until the app, Grafana and Prometheus
+# answer on the fixed (Elastic) IP. K3s and every pod come back on their own;
+# no redeploy is needed. Use "stop" afterwards to save AWS credits.
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'start, stop or status'
+        required: true
+        default: status
+        type: choice
+        options: [start, stop, status]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ops-power
+  cancel-in-progress: false
+
+jobs:
+  power:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      EC2_SERVER_NAME: ${{ vars.EC2_SERVER_NAME || 'DevOpsFinal' }}
+      ACTION: ${{ inputs.action }}
+    steps:
+      - name: AWS credentials
+        env:
+          K1: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          K2: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          K1=$(printf '%s' "$K1" | tr -d '[:space:]'); K2=$(printf '%s' "$K2" | tr -d '[:space:]')
+          echo "::add-mask::$K1"; echo "::add-mask::$K2"
+          { echo "AWS_ACCESS_KEY_ID=$K1"; echo "AWS_SECRET_ACCESS_KEY=$K2"; } >> "$GITHUB_ENV"
+
+      - name: Find cluster instances
+        run: |
+          IDS=$(aws ec2 describe-instances \
+            --filters "Name=tag:Name,Values=${EC2_SERVER_NAME},nexus-taskflow-worker-*" \
+                      "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+            --query 'Reservations[].Instances[].InstanceId' --output text)
+          [ -n "$IDS" ] || { echo "::error::No cluster instances found"; exit 1; }
+          echo "IDS=$IDS" >> "$GITHUB_ENV"
+          aws ec2 describe-instances --instance-ids $IDS \
+            --query 'Reservations[].Instances[].[Tags[?Key==`Name`]|[0].Value,InstanceType,State.Name,PublicIpAddress]' --output table
+
+      - name: Start instances
+        if: env.ACTION == 'start'
+        run: |
+          aws ec2 start-instances --instance-ids $IDS --query 'StartingInstances[].[InstanceId,CurrentState.Name]' --output text
+          aws ec2 wait instance-running --instance-ids $IDS
+          aws ec2 wait instance-status-ok --instance-ids $IDS
+          echo "All instances running and passing EC2 status checks"
+
+      - name: Stop instances
+        if: env.ACTION == 'stop'
+        run: |
+          aws ec2 stop-instances --instance-ids $IDS --query 'StoppingInstances[].[InstanceId,CurrentState.Name]' --output text
+          aws ec2 wait instance-stopped --instance-ids $IDS
+          echo "All instances stopped"
+
+      - name: Wait for the app and monitoring to answer
+        if: env.ACTION != 'stop'
+        run: |
+          IP=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=${EC2_SERVER_NAME}" \
+            --query 'Reservations[].Instances[].PublicIpAddress' --output text)
+          [ -n "$IP" ] && [ "$IP" != "None" ] || { echo "::error::Server has no public IP (is it stopped?)"; exit 1; }
+          echo "IP=$IP" >> "$GITHUB_ENV"
+          check() { curl -fsS -m 5 "$1" >/dev/null 2>&1; }
+          for i in $(seq 1 40); do
+            A=down; G=down; P=down
+            check "http://$IP:30080/health" && A=up
+            check "http://$IP:30030/api/health" && G=up
+            check "http://$IP:30090/-/ready" && P=up
+            echo "[$i] app=$A grafana=$G prometheus=$P"
+            [ "$A$G$P" = "upupup" ] && break
+            sleep 15
+          done
+          [ "$A$G$P" = "upupup" ] || { echo "::error::Services did not come up within 10 minutes"; exit 1; }
+          curl -fsS "http://$IP:30080/api/tasks" | jq 'length' | xargs -I{} echo "Tasks served from PostgreSQL: {}"
+          curl -fsS "http://$IP:30090/api/v1/targets?state=active" \
+            | jq -r '.data.activeTargets[] | "\(.labels.job)\t\(.health)"' | sort | uniq -c
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Cluster power: ${ACTION}"
+            if [ -n "${IP:-}" ]; then
+              echo "| Service | URL |"; echo "|---|---|"
+              echo "| App | http://${IP}:30080 |"
+              echo "| Grafana | http://${IP}:30030 |"
+              echo "| Prometheus | http://${IP}:30090 |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

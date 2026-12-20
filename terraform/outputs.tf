@@ -4,8 +4,8 @@ output "server_instance_id" {
 }
 
 output "server_public_ip" {
-  description = "Public IP of the K3s server"
-  value       = data.aws_instance.server.public_ip
+  description = "Elastic (fixed) public IP of the K3s server"
+  value       = aws_eip.server.public_ip
 }
 
 output "server_private_ip" {
@@ -31,15 +31,15 @@ output "security_group_id" {
 
 output "app_url" {
   description = "Frontend URL"
-  value       = "http://${data.aws_instance.server.public_ip}:30080"
+  value       = "http://${aws_eip.server.public_ip}:30080"
 }
 
 output "grafana_url" {
   description = "Grafana URL"
-  value       = "http://${data.aws_instance.server.public_ip}:30030"
+  value       = "http://${aws_eip.server.public_ip}:30030"
 }
 
 output "prometheus_url" {
   description = "Prometheus URL"
-  value       = "http://${data.aws_instance.server.public_ip}:30090"
+  value       = "http://${aws_eip.server.public_ip}:30090"
 }

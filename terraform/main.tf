@@ -29,8 +29,8 @@ provider "aws" {
 # ---------------------------------------------------------------------------
 data "aws_instance" "server" {
   filter {
-    name   = "ip-address"
-    values = [var.server_public_ip]
+    name   = "tag:Name"
+    values = [var.server_name]
   }
 
   filter {
@@ -102,6 +102,17 @@ resource "aws_security_group" "k3s" {
 
   tags = {
     Name = "${var.project_name}-k3s"
+  }
+}
+
+# Fixed public address for the server: survives stop/start, so the app and
+# Grafana URLs never change between demos.
+resource "aws_eip" "server" {
+  domain   = "vpc"
+  instance = data.aws_instance.server.id
+
+  tags = {
+    Name = "${var.project_name}-server"
   }
 }
 

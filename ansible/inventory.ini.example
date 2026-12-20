@@ -1,7 +1,7 @@
 # Generated automatically by the pipeline from Terraform outputs.
 # For a manual run, copy to inventory.ini and adjust.
 [k3s_server]
-98.94.87.70 ansible_user=ubuntu
+<server-elastic-ip> ansible_user=ubuntu
 
 [k3s_agents]
 # worker public IPs (only when worker_count > 0)
