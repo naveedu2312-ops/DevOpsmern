@@ -1,7 +1,7 @@
 # Pipeline execution evidence and change log
 
 All results below come from real GitHub Actions runs and live checks against
-`98.94.87.70`, recorded on 19 Dec 2026. Run links:
+`3.228.52.109`, recorded on 19 Dec 2026. Run links:
 `https://github.com/naveedu2312-ops/DevOpsmern/actions/runs/<run id>`.
 
 ## 1. Final state: fully green, end to end
@@ -19,7 +19,7 @@ All results below come from real GitHub Actions runs and live checks against
 | 7 | Playwright E2E - published images on docker compose | ✅ | `6 passed` |
 | 8 | Terraform - provision AWS infrastructure | ✅ | `No changes. Your infrastructure matches the configuration.` |
 | 9 | Ansible - configure K3s & deploy | ✅ | all rollouts complete, in-cluster `/health` = ok |
-| 10 | Playwright smoke + monitoring checks on EC2 | ✅ | `6 passed` against `http://98.94.87.70:30080`; Grafana `database: ok`; Prometheus backend targets up |
+| 10 | Playwright smoke + monitoring checks on EC2 | ✅ | `6 passed` against `http://3.228.52.109:30080`; Grafana `database: ok`; Prometheus backend targets up |
 | 11 | Rollback on failed deployment | ⏭ skipped | correct - nothing failed |
 
 Previous consecutive green run: **50518024631** (commit `2826c4e`).
@@ -49,9 +49,9 @@ prometheus              http://localhost:9090/metrics                 up
 
 ### Independent live verification (browser on the operator's machine)
 
-- `http://98.94.87.70:30080` - dashboard renders "Welcome back, Alex" with task counts
+- `http://3.228.52.109:30080` - dashboard renders "Welcome back, Alex" with task counts
   read from PostgreSQL (Total 2, In Progress 1, Pending 1).
-- `http://98.94.87.70:30030` - Grafana login page served (anonymous access disabled).
+- `http://3.228.52.109:30030` - Grafana login page served (anonymous access disabled).
 - Prometheus queries returned: all 5 `up` series = 1; node CPU ~5.6 %; node memory ~43 %;
   backend counters include `POST / 201` and `DELETE /:id 204` produced by the
   production Playwright run.
@@ -65,7 +65,7 @@ Terraform: `Plan: 2 to add, 0 to change, 0 to destroy` - `aws_instance.worker["a
 
 ```
 app        -> ip-172-31-31-181 (172.31.31.181)   public 54.91.193.198
-data       -> ip-172-31-25-210 (172.31.25.210)   public 98.94.87.70 (server)
+data       -> ip-172-31-25-210 (172.31.25.210)   public 3.228.52.109 (server)
 monitoring -> ip-172-31-19-35  (172.31.19.35)    public 3.81.235.33
 
 NAMESPACE       SERVICE     NODE              EXPECTED-ROLE
@@ -83,6 +83,22 @@ kubernetes-cadvisor x3, backend x2, prometheus. Live per-node readings: CPU 2-5 
 memory 30-40 %. Existing tasks in PostgreSQL were preserved across the move.
 Monitoring volumes were recreated on the monitoring node (metrics history from before
 the move was not carried over).
+
+## 1c. Demo readiness: fixed IP and one-click start (20-21 Dec)
+
+The instances had been stopped (user-initiated, 19 Dec 22:21 GMT), which released the
+public IP 98.94.87.70 that the pipeline used to find the server.
+
+| Run | Result |
+|---|---|
+| 50674844417 `Ops - power: start` (old config, from cold) | all instances running; app, Grafana, Prometheus up on the first check; 2 tasks served from PostgreSQL; targets up: backend x2, node-exporter x3, cAdvisor x3 - **no redeploy needed** |
+| 50675431455 CI/CD (commit `c0dc1c1`) | all green; Terraform found the server by tag `Name=DevOpsFinal`, `Plan: 1 to add` -> `aws_eip.server` = **3.228.52.109**; production Playwright 6 passed; placement OK for all 7 pods |
+| 50676198194 `Ops - power: stop` | all instances stopped |
+| 50676299841 `Ops - power: start` | came back on **3.228.52.109**; every service up on the first check |
+
+Changes: server lookup by Name tag instead of IP; `aws_eip.server`; CI/CD fails fast
+with a clear message when instances are stopped; new `ops-power.yml` workflow;
+diagnostics workflow looks the IP up in AWS.
 
 ## 2. Failure handling proven by real runs
 
@@ -122,6 +138,7 @@ Applied only by the pipeline (Ansible / Terraform), never by hand:
 - AWS: security group `nexus-taskflow-k3s` + attachment to the instance's network interface;
   S3 bucket `nexus-taskflow-tfstate-<account>` (versioned, public access blocked).
 
+- AWS (demo readiness): Elastic IP `eipalloc-0dfc7e588095aa290` (3.228.52.109) attached to the server.
 - AWS (multi-node change): 2 x t3.small instances `nexus-taskflow-worker-app` and
   `nexus-taskflow-worker-monitoring`, joined as K3s agents; node labels `nexus/app|data|monitoring`.
 

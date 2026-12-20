@@ -7,11 +7,27 @@ production and rolls back automatically if verification fails. No manual steps.
 
 [![Nexus TaskFlow CI/CD](https://github.com/naveedu2312-ops/DevOpsmern/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/naveedu2312-ops/DevOpsmern/actions/workflows/ci-cd.yml)
 
+> **Fixed address (Elastic IP): 3.228.52.109.** The instances are normally stopped to save
+> AWS credits. See [Demo day](#demo-day) to bring everything up with one click.
+
 | Live service | URL |
 |---|---|
-| Application | http://98.94.87.70:30080 |
-| Grafana (user `admin`, password = `GRAFANA_ADMIN_PASSWORD` secret) | http://98.94.87.70:30030 |
-| Prometheus | http://98.94.87.70:30090 |
+| Application | http://3.228.52.109:30080 |
+| Grafana (user `admin`, password = `GRAFANA_ADMIN_PASSWORD` secret) | http://3.228.52.109:30030 |
+| Prometheus | http://3.228.52.109:30090 |
+
+## Demo day
+
+1. GitHub -> **Actions** -> **Ops - power (start / stop / status)** -> **Run workflow** -> `start`.
+2. Wait about 3 minutes. The run turns green only when the app, Grafana and Prometheus
+   all answer; its summary lists the links. K3s and every pod come back on their own,
+   no redeploy is needed.
+3. Optional live demo of CI/CD: push any small change to `main` and show the pipeline run
+   end to end (about 6 minutes).
+4. Afterwards: **Ops - power** -> `stop`.
+
+If the instances are stopped, the deploy pipeline stops at Terraform with
+"Start them (Actions -> 'Ops - power' -> start)", rather than failing somewhere obscure.
 
 ## Tools
 
@@ -59,6 +75,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (diagrams, design decision
 ```text
 .github/workflows/ci-cd.yml           # the pipeline
 .github/workflows/ops-diagnostics.yml # read-only cluster diagnostics over SSH
+.github/workflows/ops-power.yml       # one-click start / stop / status of the cluster
 backend/      frontend/      database/init.sql
 kubernetes/   # Kustomize: app + monitoring/ (Prometheus, Grafana, node-exporter)
 terraform/    # S3 backend, existing-EC2 lookup, security group, optional workers
@@ -80,15 +97,15 @@ Repository secrets (Settings -> Secrets and variables -> Actions):
 | `POSTGRES_PASSWORD` | database password, injected as a K8s secret |
 | `GRAFANA_ADMIN_PASSWORD` | Grafana admin password, injected as a K8s secret |
 
-Optional repository variables: `AWS_REGION` (default `us-east-1`), `EC2_PUBLIC_IP`
-(default `98.94.87.70`), `WORKER_ROLES` (default `["app","monitoring"]`: one t3.small
+Optional repository variables: `AWS_REGION` (default `us-east-1`), `EC2_SERVER_NAME`
+(Name tag of the server instance, default `DevOpsFinal`), `WORKER_ROLES` (default `["app","monitoring"]`: one t3.small
 worker per role, about 20 USD/month each; `[]` runs everything on the server).
 
 ## Cluster layout
 
 | Node | Runs |
 |---|---|
-| Server 98.94.87.70 (existing) | K3s control plane, PostgreSQL |
+| Server 3.228.52.109 (existing c7i-flex.large, Elastic IP) | K3s control plane, PostgreSQL |
 | `worker-app` (t3.small, Terraform) | frontend x2, backend x2 |
 | `worker-monitoring` (t3.small, Terraform) | Prometheus, Grafana |
 

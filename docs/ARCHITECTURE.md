@@ -36,7 +36,7 @@ flowchart TB
 
     subgraph AWS["AWS us-east-1 - security group nexus-taskflow-k3s (22, 30080, 30030, 30090, all traffic between nodes)"]
       S3[(S3 bucket<br/>Terraform state)]
-      subgraph SRV["Server 98.94.87.70 - existing instance<br/>K3s control plane - label nexus/data"]
+      subgraph SRV["Server 3.228.52.109 - existing instance<br/>K3s control plane - label nexus/data"]
         NP{{NodePorts<br/>routed to any node}}
         DB[(PostgreSQL 16<br/>PVC 5Gi)]
         NE1[node-exporter]
@@ -68,7 +68,7 @@ back to the server, so the same manifests also run on a single node
 
 | Node | Instance | Services | Approx. cost |
 |---|---|---|---|
-| Server `ip-172-31-25-210` (98.94.87.70) | existing, 4 GB | K3s control plane, PostgreSQL | existing |
+| Server `ip-172-31-25-210` (Elastic IP 3.228.52.109) | existing c7i-flex.large, 4 GB | K3s control plane, PostgreSQL | existing |
 | `worker-app` `ip-172-31-31-181` | t3.small, 2 GB | frontend x2, backend x2 | ~20 USD/month |
 | `worker-monitoring` `ip-172-31-19-35` | t3.small, 2 GB | Prometheus, Grafana | ~20 USD/month |
 
@@ -88,8 +88,9 @@ back to the server, so the same manifests also run on a single node
 
 ## 4. Key design decisions
 
-- **The existing EC2 is never replaced.** Terraform reads it via a `data` source and only
-  attaches a new security group. A pipeline safety step aborts if a plan would ever
+- **The existing EC2 is never replaced.** Terraform finds it by its Name tag (`DevOpsFinal`)
+  via a `data` source and only attaches a security group and an Elastic IP, so the address
+  survives stop/start. A pipeline safety step aborts if a plan would ever
   delete or replace a non-worker instance.
 - **The image that is tested is the image that is deployed.** Images are pushed to GHCR by
   commit SHA after the Trivy gate; Playwright then pulls those exact images; K3s deploys
