@@ -4,6 +4,9 @@ All results below come from real GitHub Actions runs and live checks against
 `3.228.52.109`, recorded on 19 Dec 2026. Run links:
 `https://github.com/naveedu2312-ops/DevOpsmern/actions/runs/<run id>`.
 
+> Note: runs before 21 Dec reached the server on its original public IP 98.94.87.70.
+> Addresses in this document are written as the current fixed Elastic IP 3.228.52.109.
+
 ## 1. Final state: fully green, end to end
 
 **Run 50518698399** (commit `cd7ead1`, `main`) - push to verified production in ~6 minutes.
