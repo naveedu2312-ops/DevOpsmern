@@ -1,0 +1,25 @@
+name: Ops - AWS status (read-only)
+on:
+  push:
+    branches: ['ops/diag-**']
+permissions:
+  contents: read
+jobs:
+  aws:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: AWS credentials
+        env:
+          K1: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          K2: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          K1=$(printf '%s' "$K1" | tr -d '[:space:]'); K2=$(printf '%s' "$K2" | tr -d '[:space:]')
+          echo "::add-mask::$K1"; echo "::add-mask::$K2"
+          { echo "AWS_ACCESS_KEY_ID=$K1"; echo "AWS_SECRET_ACCESS_KEY=$K2"; echo "AWS_DEFAULT_REGION=us-east-1"; } >> "$GITHUB_ENV"
+      - name: Instances (read-only)
+        run: |
+          aws ec2 describe-instances --query 'Reservations[].Instances[].[Tags[?Key==`Name`]|[0].Value, InstanceId, InstanceType, State.Name, StateTransitionReason, PublicIpAddress, PrivateIpAddress, join(`,`, SecurityGroups[].GroupName)]' --output table
+      - name: Cluster security group rules (read-only)
+        run: |
+          aws ec2 describe-security-groups --filters Name=group-name,Values=nexus-taskflow-k3s --query 'SecurityGroups[].IpPermissions[].[IpProtocol,FromPort,ToPort,join(`,`,IpRanges[].CidrIp)]' --output table
