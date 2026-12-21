@@ -431,6 +431,18 @@
           ansible.builtin.fail:
             msg: "Workloads did not become ready - see diagnostics above"
 
+    - name: Sync Grafana admin password with the GRAFANA_ADMIN_PASSWORD secret
+      ansible.builtin.shell: |
+        set -o pipefail
+        printf '%s' "$GFPW" | {{ kubectl }} -n monitoring exec -i deploy/grafana -- \
+          sh -c 'grafana cli admin reset-admin-password --password-from-stdin' >/dev/null
+      args:
+        executable: /bin/bash
+      environment:
+        GFPW: "{{ grafana_password }}"
+      no_log: true
+      changed_when: true
+
     - name: Verify every service runs on its own role node
       ansible.builtin.shell: |
         set -uo pipefail
