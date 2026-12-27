@@ -22,6 +22,7 @@ export const ProjectsPage: React.FC<{ refreshKey: number; onChanged: () => void 
       .then((data) => {
         if (active) setProjects(data);
       })
+      .catch((err) => console.error('Failed to load projects', err))
       .finally(() => {
         if (active) setLoading(false);
       });

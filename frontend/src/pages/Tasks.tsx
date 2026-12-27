@@ -49,6 +49,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
       .then((data) => {
         if (active) setTasks(data);
       })
+      .catch((err) => console.error('Failed to load tasks', err))
       .finally(() => {
         if (active) setLoading(false);
       });
