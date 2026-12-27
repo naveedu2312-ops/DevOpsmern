@@ -74,3 +74,23 @@ backend runs as the non-root `node` user.
 
 No CRITICAL or HIGH vulnerability in shipped code or images; the only CRITICAL item is
 a documented, accepted network-egress rule.
+
+## SonarQube code analysis
+
+Job "Security - SonarQube code analysis and quality gate" in `.github/workflows/ci-cd.yml`;
+settings in `sonar-project.properties`. A SonarQube Community Build server runs as a
+container inside the job (no external account or secret), scans `backend/src` and
+`frontend/src`, and the scanner waits for the quality gate. The gate fails if the
+reliability or security rating of the whole codebase is worse than A. The image build
+and everything after it need this job, so a failed gate stops the release.
+
+| Run | Result |
+|---|---|
+| 52096059161 (first scan) | 2 bugs found: unhandled promise rejections in `Projects.tsx` and `Tasks.tsx` |
+| 52097031195 (proof branch `sonar-gate-proof`) | Gate FAILED on the unfixed code; Docker, Terraform and deploy were skipped |
+| 52097301844 (after fix, `main`) | Gate PASSED: 0 bugs, 0 vulnerabilities, 0 security hotspots, ratings A; full deploy green |
+
+Remaining: 12 code smells, mostly accessibility (form labels not tied to inputs). They
+do not affect the gate and are listed in the `sonarqube-report` artifact of each run.
+Because the server is created fresh in every run, results are kept as that artifact and
+in the job summary, not in a permanent dashboard.

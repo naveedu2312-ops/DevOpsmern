@@ -40,7 +40,7 @@ If the instances are stopped, the deploy pipeline stops at Terraform with
 | CI/CD | GitHub Actions |
 | Testing | Playwright (+ Vitest/Supertest unit/API tests) |
 | Monitoring | Prometheus + Grafana (+ node-exporter, cAdvisor) |
-| Security | Trivy (dependencies, secrets, IaC, images) |
+| Security | Trivy (dependencies, secrets, IaC, images) + SonarQube (code quality and security) |
 
 ## Pipeline
 
@@ -60,6 +60,7 @@ flowchart LR
 | Frontend type-check + build | every push | TypeScript or build error |
 | IaC validation | every push | `terraform fmt/validate`, Ansible syntax, kustomize render or kubeconform fails |
 | Trivy repo scan | every push | CRITICAL fixable vulnerability or leaked secret |
+| SonarQube analysis | every push | Quality gate: reliability or security rating worse than A on the whole codebase |
 | Docker build + Trivy image scan + GHCR push | every push | CRITICAL fixable vulnerability in an image |
 | Playwright E2E on the published images | every push | any E2E test fails -> **nothing is deployed** |
 | Terraform | `main` | plan/apply error, or a plan that would delete/replace the server |

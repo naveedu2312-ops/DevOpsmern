@@ -84,6 +84,7 @@ back to the server, so the same manifests also run on a single node
 | **GitHub Actions** (CI/CD) | `.github/workflows/ci-cd.yml` | 11-job gated pipeline; `ops-diagnostics.yml` for read-only cluster troubleshooting |
 | **Playwright** (testing) | `tests/` | 6 E2E tests run twice: pre-deploy on the published images, post-deploy on production |
 | **Prometheus + Grafana** (monitoring) | `kubernetes/monitoring/`, `monitoring/` | Scrapes backend pods, node-exporter, cAdvisor; Grafana dashboard provisioned as code |
+| **SonarQube** (code quality) | pipeline | A SonarQube Community server starts inside the job, scans `backend/src` and `frontend/src`, and a quality gate (reliability and security rated A) blocks the image build and deploy. Settings: `sonar-project.properties` |
 | **Trivy** (security) | pipeline | Repo deps + secrets + IaC misconfig scan, and image scans for both services; CRITICAL findings block |
 
 ## 4. Key design decisions
