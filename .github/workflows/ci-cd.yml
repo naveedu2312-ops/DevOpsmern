@@ -207,14 +207,14 @@ jobs:
           echo "::add-mask::$TOKEN"
           echo "SONAR_ADMIN_PW=$PW" >> "$GITHUB_ENV"
           echo "SONAR_TOKEN=$TOKEN" >> "$GITHUB_ENV"
-      - name: Define the quality gate (no new bugs or vulnerabilities, rated A)
+      - name: Define the quality gate (whole codebase, reliability and security rated A)
         run: |
           api() { curl -fsS -u "admin:$SONAR_ADMIN_PW" -X POST "http://localhost:9000/api/$1" "${@:2}"; }
           api qualitygates/create --data-urlencode name=NexusGate >/dev/null
           api qualitygates/create_condition --data-urlencode gateName=NexusGate \
-            --data-urlencode metric=new_reliability_rating --data-urlencode op=GT --data-urlencode error=1 >/dev/null
+            --data-urlencode metric=reliability_rating --data-urlencode op=GT --data-urlencode error=1 >/dev/null
           api qualitygates/create_condition --data-urlencode gateName=NexusGate \
-            --data-urlencode metric=new_security_rating --data-urlencode op=GT --data-urlencode error=1 >/dev/null
+            --data-urlencode metric=security_rating --data-urlencode op=GT --data-urlencode error=1 >/dev/null
           api qualitygates/set_as_default --data-urlencode name=NexusGate >/dev/null
       - name: Analyse the code (GATE - fails the pipeline if the quality gate fails)
         run: |
