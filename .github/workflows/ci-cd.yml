@@ -174,12 +174,81 @@ jobs:
           format: table
           exit-code: '1'
 
+  # ------------------------------------------ 2b. CODE QUALITY (SONARQUBE)
+  sonarqube:
+    name: Security - SonarQube code analysis and quality gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Start SonarQube Community server (container)
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name sonarqube -p 9000:9000 sonarqube:community
+      - name: Wait until SonarQube is ready
+        run: |
+          for i in $(seq 1 60); do
+            S=$(curl -s http://localhost:9000/api/system/status | jq -r .status 2>/dev/null || true)
+            echo "[$i] status=${S:-starting}"
+            [ "$S" = "UP" ] && exit 0
+            sleep 10
+          done
+          docker logs sonarqube | tail -50
+          echo "::error::SonarQube did not become ready in 10 minutes"; exit 1
+      - name: Secure the server and create a scan token
+        run: |
+          PW="Sq-$(openssl rand -hex 16)"
+          echo "::add-mask::$PW"
+          curl -fsS -u admin:admin -X POST http://localhost:9000/api/users/change_password \
+            --data-urlencode login=admin --data-urlencode previousPassword=admin \
+            --data-urlencode "password=$PW" >/dev/null
+          TOKEN=$(curl -fsS -u "admin:$PW" -X POST http://localhost:9000/api/user_tokens/generate \
+            --data-urlencode name=ci | jq -r .token)
+          echo "::add-mask::$TOKEN"
+          echo "SONAR_ADMIN_PW=$PW" >> "$GITHUB_ENV"
+          echo "SONAR_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+      - name: Define the quality gate (no new bugs or vulnerabilities, rated A)
+        run: |
+          api() { curl -fsS -u "admin:$SONAR_ADMIN_PW" -X POST "http://localhost:9000/api/$1" "${@:2}"; }
+          api qualitygates/create --data-urlencode name=NexusGate >/dev/null
+          api qualitygates/create_condition --data-urlencode gateName=NexusGate \
+            --data-urlencode metric=new_reliability_rating --data-urlencode op=GT --data-urlencode error=1 >/dev/null
+          api qualitygates/create_condition --data-urlencode gateName=NexusGate \
+            --data-urlencode metric=new_security_rating --data-urlencode op=GT --data-urlencode error=1 >/dev/null
+          api qualitygates/set_as_default --data-urlencode name=NexusGate >/dev/null
+      - name: Analyse the code (GATE - fails the pipeline if the quality gate fails)
+        run: |
+          docker run --rm --network host -e SONAR_TOKEN \
+            -v "$GITHUB_WORKSPACE:/usr/src" sonarsource/sonar-scanner-cli:latest \
+            -Dsonar.host.url=http://localhost:9000 -Dsonar.qualitygate.wait=true
+      - name: Collect the report
+        if: always()
+        run: |
+          B="http://localhost:9000/api"; A="admin:$SONAR_ADMIN_PW"
+          curl -s -u "$A" "$B/qualitygates/project_status?projectKey=nexus-taskflow" > sonar-gate.json || true
+          curl -s -u "$A" "$B/measures/component?component=nexus-taskflow&metricKeys=ncloc,bugs,vulnerabilities,code_smells,security_hotspots,duplicated_lines_density,reliability_rating,security_rating,sqale_rating" > sonar-measures.json || true
+          curl -s -u "$A" "$B/issues/search?componentKeys=nexus-taskflow&ps=100&resolved=false" > sonar-issues.json || true
+          {
+            echo "### SonarQube"
+            echo "Quality gate: $(jq -r '.projectStatus.status // "unknown"' sonar-gate.json)"
+            echo
+            echo "| Metric | Value |"; echo "|---|---|"
+            jq -r '.component.measures[]? | "| \(.metric) | \(.value) |"' sonar-measures.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Open issues:"; jq -r '.issues[]? | "\(.severity) \(.type) \(.component):\(.line // 0) \(.message)"' sonar-issues.json | head -40
+      - name: Upload SonarQube report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sonarqube-report
+          path: sonar-*.json
+
   # ------------------------------------- 3. BUILD + SECURITY (IMAGES) + PUBLISH
   build-scan-publish:
     name: Docker - build, Trivy gate, publish (${{ matrix.service }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    needs: [backend-test, frontend-build, iac-validate, trivy-repo]
+    needs: [backend-test, frontend-build, iac-validate, trivy-repo, sonarqube]
     permissions:
       contents: read
       packages: write
